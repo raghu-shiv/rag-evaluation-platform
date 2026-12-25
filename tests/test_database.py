@@ -1,5 +1,6 @@
 """PostgreSQL integration check; enabled when TEST_DATABASE_URL is supplied."""
 
+import math
 import os
 
 import pytest
@@ -28,5 +29,11 @@ async def test_postgres_pgvector_extension():
                 )
             )
             assert index.scalar_one() == "hnsw"
+            vector_query = await connection.execute(
+                text("SELECT embedding <=> embedding FROM chunks LIMIT 1")
+            )
+            distance = vector_query.scalar_one_or_none()
+            if distance is not None:
+                assert math.isclose(distance, 0.0, abs_tol=1e-7)
     finally:
         await engine.dispose()

@@ -1,13 +1,43 @@
 import json
+import sys
 from pathlib import Path
 
+import httpx
 import pytest
+from deepeval.test_case import LLMTestCase
 
-from app.evaluate import compare_baseline, load_dataset, make_metrics
+import app.evaluate as evaluation
 
 
-def test_dataset_has_25_plus_cases_and_required_categories():
-    cases = load_dataset(Path("data/evaluation_cases.jsonl"))
+def _baseline(path: Path, means: dict[str, float] | None = None) -> Path:
+    path.write_text(
+        json.dumps(
+            {
+                "run_id": "baseline-run",
+                "metric_means": means or {name: 0.8 for name in evaluation.METRIC_NAMES},
+            }
+        ),
+        encoding="utf-8",
+    )
+    return path
+
+
+def _report(*, metric_thresholds_passed: bool, means: dict[str, float] | None = None):
+    return {
+        "metric_thresholds_passed": metric_thresholds_passed,
+        "metric_means": means or {name: 0.8 for name in evaluation.METRIC_NAMES},
+        "cases": [],
+        "regression_comparison": None,
+        "regression_passed": None,
+        "regression_failures": [],
+        "baseline_run_id": None,
+        "metric_deltas": None,
+        "passed": metric_thresholds_passed,
+    }
+
+
+def test_dataset_loads_versioned_cases_and_categories():
+    cases = evaluation.load_dataset(Path("data/evaluation_cases.jsonl"))
     assert len(cases) >= 25
     assert {
         "document_understanding",
@@ -18,10 +48,21 @@ def test_dataset_has_25_plus_cases_and_required_categories():
     } <= {case["category"] for case in cases}
 
 
-def test_all_required_deepeval_metrics_are_configured(monkeypatch):
-    import app.evaluate as evaluation
+def test_dataset_validation_reports_invalid_json_and_missing_fields(tmp_path):
+    malformed = tmp_path / "malformed.jsonl"
+    malformed.write_text('{"id":\n', encoding="utf-8")
+    with pytest.raises(ValueError, match="line 1"):
+        evaluation.load_dataset(malformed)
 
+    incomplete = tmp_path / "incomplete.jsonl"
+    incomplete.write_text(json.dumps({"id": "only-id"}), encoding="utf-8")
+    with pytest.raises(ValueError, match="missing fields"):
+        evaluation.load_dataset(incomplete)
+
+
+def test_all_four_deepeval_metrics_use_openrouter_configuration(monkeypatch):
     judge_args = {}
+    metric_calls = []
 
     monkeypatch.setattr(evaluation.settings, "openrouter_api_key", "test-key")
     monkeypatch.setattr(
@@ -29,54 +70,321 @@ def test_all_required_deepeval_metrics_are_configured(monkeypatch):
         "GPTModel",
         lambda **kwargs: judge_args.update(kwargs) or object(),
     )
-    monkeypatch.setattr(evaluation, "FaithfulnessMetric", lambda **kwargs: object())
-    monkeypatch.setattr(evaluation, "AnswerRelevancyMetric", lambda **kwargs: object())
-    monkeypatch.setattr(evaluation, "ContextualPrecisionMetric", lambda **kwargs: object())
-    monkeypatch.setattr(evaluation, "ContextualRecallMetric", lambda **kwargs: object())
-    assert set(make_metrics(0.7)) == {
-        "faithfulness",
-        "answer_relevancy",
-        "contextual_precision",
-        "contextual_recall",
-    }
+    for metric_name in (
+        "FaithfulnessMetric",
+        "AnswerRelevancyMetric",
+        "ContextualPrecisionMetric",
+        "ContextualRecallMetric",
+    ):
+        monkeypatch.setattr(
+            evaluation,
+            metric_name,
+            lambda **kwargs: metric_calls.append(kwargs) or object(),
+        )
+
+    metrics = evaluation.make_metrics(0.7)
+    assert set(metrics) == set(evaluation.METRIC_NAMES)
     assert judge_args == {
         "model": evaluation.settings.openrouter_chat_model,
         "api_key": "test-key",
         "base_url": evaluation.settings.openrouter_base_url,
     }
+    assert len(metric_calls) == 4
+    assert all(call["threshold"] == 0.7 for call in metric_calls)
 
 
-def test_regression_comparison_explains_metric_drop(tmp_path):
-    baseline_path = tmp_path / "baseline.json"
-    baseline_path.write_text(
-        json.dumps(
-            {
-                "run_id": "baseline",
-                "metric_means": {
-                    "faithfulness": 0.9,
-                    "answer_relevancy": 0.9,
-                    "contextual_precision": 0.9,
-                    "contextual_recall": 0.9,
-                },
-            }
-        )
+class _Metric:
+    def __init__(self, score=0.9, passed=True, reason="ok", error=None):
+        self.score = score
+        self.success = passed
+        self.reason = reason
+        self.error = error
+
+    def measure(self, test_case):
+        if self.error:
+            raise self.error
+
+
+def test_successful_metric_results_have_completed_status(monkeypatch):
+    monkeypatch.setattr(
+        evaluation,
+        "make_metrics",
+        lambda threshold, judge: {name: _Metric() for name in evaluation.METRIC_NAMES},
     )
-    report = {
-        "metric_means": {
-            "faithfulness": 0.9,
-            "answer_relevancy": 0.9,
-            "contextual_precision": 0.6,
-            "contextual_recall": 0.5,
-        }
+    test_case = LLMTestCase(input="q", actual_output="a", expected_output="a")
+    results = evaluation.evaluate_metrics(test_case, 0.7, judge=object())
+    assert all(result["status"] == "completed" for result in results.values())
+    assert all(result["score"] == 0.9 and result["passed"] for result in results.values())
+    assert all("error_type" not in result for result in results.values())
+
+
+def test_metric_exception_is_error_null_score_and_other_metrics_continue(monkeypatch):
+    calls = []
+    metric_map = {
+        name: _Metric(error=TimeoutError("judge timed out"))
+        if name == "faithfulness"
+        else _Metric()
+        for name in evaluation.METRIC_NAMES
     }
-    result = compare_baseline(report, baseline_path, tolerance=0.05)
-    assert result["regression_comparison"]["passed"] is False
-    assert any(
-        "contextual_recall regressed" in failure
-        for failure in result["regression_comparison"]["failures"]
+    monkeypatch.setattr(evaluation, "make_metrics", lambda threshold, judge: metric_map)
+    monkeypatch.setattr(_Metric, "measure", lambda self, case: self.error and _raise(self.error))
+    test_case = LLMTestCase(input="q", actual_output="a", expected_output="a")
+    results = evaluation.evaluate_metrics(test_case, 0.7, judge=object())
+    calls.extend(results)
+    assert len(calls) == 4
+    assert results["faithfulness"] == {
+        "status": "error",
+        "score": None,
+        "passed": False,
+        "reason": "judge timed out",
+        "error_type": "TimeoutError",
+    }
+    assert results["answer_relevancy"]["status"] == "completed"
+
+
+def _raise(error):
+    raise error
+
+
+def test_metric_summary_does_not_turn_execution_errors_into_zero_scores():
+    cases = [
+        {
+            "metrics": {
+                name: {
+                    "status": "error" if name == "faithfulness" else "completed",
+                    "score": None if name == "faithfulness" else 0.8,
+                    "passed": name != "faithfulness",
+                }
+                for name in evaluation.METRIC_NAMES
+            }
+        }
+    ]
+    means, statuses, passed = evaluation._metric_summary(cases)
+    assert means["faithfulness"] is None
+    assert means["answer_relevancy"] == 0.8
+    assert statuses["faithfulness"] == {"completed": 0, "errors": 1, "threshold_failures": 0}
+    assert passed is False
+
+
+@pytest.mark.parametrize(
+    ("metric_pass", "baseline_means", "current_means", "expected_regression", "expected_pass"),
+    [
+        (True, 0.8, 0.8, True, True),
+        (True, 0.9, 0.8, False, False),
+        (False, 0.8, 0.8, True, False),
+        (False, 0.9, 0.8, False, False),
+    ],
+)
+def test_overall_status_combines_metric_and_regression_results(
+    tmp_path, metric_pass, baseline_means, current_means, expected_regression, expected_pass
+):
+    baseline_file = _baseline(
+        tmp_path / "baseline.json",
+        {name: baseline_means for name in evaluation.METRIC_NAMES},
+    )
+    report = _report(
+        metric_thresholds_passed=metric_pass,
+        means={name: current_means for name in evaluation.METRIC_NAMES},
+    )
+    evaluation.compare_baseline(report, baseline_file, tolerance=0.05)
+    assert report["metric_thresholds_passed"] is metric_pass
+    assert report["regression_passed"] is expected_regression
+    assert report["passed"] is expected_pass
+    assert report["passed"] == (report["metric_thresholds_passed"] and report["regression_passed"])
+
+
+def test_baseline_report_has_null_regression_and_metric_based_pass():
+    passing = _report(metric_thresholds_passed=True)
+    evaluation._set_overall_status(passing, None)
+    assert passing["regression_comparison"] is None
+    assert passing["regression_passed"] is None
+    assert passing["passed"] is True
+
+    failing = _report(metric_thresholds_passed=False)
+    evaluation._set_overall_status(failing, None)
+    assert failing["regression_passed"] is None
+    assert failing["passed"] is False
+
+
+def _write_tiny_dataset(path: Path, count: int = 2) -> Path:
+    rows = [
+        {
+            "id": f"case-{index}",
+            "input": f"question {index}",
+            "expected_output": "answer",
+            "expected_context": "context",
+            "category": "unit",
+        }
+        for index in range(count)
+    ]
+    path.write_text("\n".join(json.dumps(row) for row in rows), encoding="utf-8")
+    return path
+
+
+class _Response:
+    def __init__(self, case_id: str, status_code: int = 200):
+        self.case_id = case_id
+        self.status_code = status_code
+        self.text = "upstream unavailable" if status_code >= 400 else ""
+        self.request = httpx.Request("POST", "http://test/query")
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise httpx.HTTPStatusError(
+                f"HTTP {self.status_code}", request=self.request, response=self
+            )
+
+    def json(self):
+        return {
+            "answer": "answer",
+            "contexts": [{"content": "context"}],
+            "retrieval_latency_ms": 1.0,
+            "generation_latency_ms": 2.0,
+            "total_latency_ms": 3.0,
+            "usage": {
+                "prompt_tokens": 4,
+                "completion_tokens": 2,
+                "total_tokens": 6,
+                "embedding_tokens": 1,
+                "estimated_cost_usd": None,
+            },
+        }
+
+
+def _mock_runner_dependencies(monkeypatch):
+    monkeypatch.setattr(evaluation.settings, "openrouter_api_key", "test-key")
+    monkeypatch.setattr(evaluation, "GPTModel", lambda **kwargs: object())
+    monkeypatch.setattr(
+        evaluation,
+        "make_metrics",
+        lambda threshold, judge: {name: _Metric() for name in evaluation.METRIC_NAMES},
     )
 
 
-def test_missing_baseline_is_clear_error(tmp_path):
-    with pytest.raises(FileNotFoundError, match="Run with --baseline first"):
-        compare_baseline({}, tmp_path / "missing.json", 0.05)
+@pytest.mark.asyncio
+async def test_evaluation_reuses_one_httpx_client_sequentially(tmp_path, monkeypatch):
+    _mock_runner_dependencies(monkeypatch)
+    dataset = _write_tiny_dataset(tmp_path / "cases.jsonl", 3)
+    instances = []
+
+    class FakeClient:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+            self.case_ids = []
+            self.closed = False
+            instances.append(self)
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, traceback):
+            self.closed = True
+
+        async def post(self, path, json):
+            self.case_ids.append(json["question"])
+            return _Response(json["question"])
+
+    monkeypatch.setattr(evaluation.httpx, "AsyncClient", FakeClient)
+    report = await evaluation.run_evaluation("http://service.test", dataset, 0.7)
+    assert len(instances) == 1
+    assert instances[0].kwargs == {"base_url": "http://service.test", "timeout": 180}
+    assert instances[0].case_ids == ["question 0", "question 1", "question 2"]
+    assert instances[0].closed is True
+    assert report["dataset"]["case_count"] == 3
+
+
+@pytest.mark.asyncio
+async def test_http_error_mentions_case_id_and_response_details(tmp_path, monkeypatch):
+    _mock_runner_dependencies(monkeypatch)
+    dataset = _write_tiny_dataset(tmp_path / "cases.jsonl", 1)
+
+    class FailingClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, traceback):
+            self.closed = True
+
+        async def post(self, path, json):
+            return _Response(json["question"], status_code=503)
+
+    monkeypatch.setattr(evaluation.httpx, "AsyncClient", lambda **kwargs: FailingClient())
+    with pytest.raises(
+        evaluation.EvaluationRequestError,
+        match="case-0.*HTTP 503: upstream unavailable",
+    ):
+        await evaluation.run_evaluation("http://service.test", dataset, 0.7)
+
+
+def test_baseline_cli_writes_report_and_exit_code_matches_passed(tmp_path, monkeypatch):
+    async def fake_run(*args):
+        return _report(metric_thresholds_passed=True)
+
+    baseline = tmp_path / "baseline.json"
+    output = tmp_path / "run.json"
+    monkeypatch.setattr(evaluation, "run_evaluation", fake_run)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["evaluate", "--baseline", "--baseline-file", str(baseline), "--output", str(output)],
+    )
+    assert evaluation.main() == 0
+    saved = json.loads(baseline.read_text(encoding="utf-8"))
+    assert saved["regression_comparison"] is None
+    assert saved["regression_passed"] is None
+    assert saved["metric_thresholds_passed"] is True
+    assert saved["passed"] is True
+    assert output.exists()
+
+
+@pytest.mark.parametrize("metric_pass,expected_exit", [(True, 0), (False, 1)])
+def test_cli_exit_code_matches_baseline_report_status(
+    tmp_path, monkeypatch, metric_pass, expected_exit
+):
+    async def fake_run(*args):
+        return _report(metric_thresholds_passed=metric_pass)
+
+    baseline = _baseline(tmp_path / "baseline.json")
+    monkeypatch.setattr(evaluation, "run_evaluation", fake_run)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "evaluate",
+            "--baseline",
+            "--baseline-file",
+            str(baseline),
+            "--output",
+            str(tmp_path / "out.json"),
+        ],
+    )
+    assert evaluation.main() == expected_exit
+
+
+@pytest.mark.parametrize(("current_mean", "expected_exit"), [(0.8, 0), (0.7, 1)])
+def test_normal_cli_exit_code_matches_combined_report_status(
+    tmp_path, monkeypatch, current_mean, expected_exit
+):
+    async def fake_run(*args):
+        return _report(
+            metric_thresholds_passed=True,
+            means={name: current_mean for name in evaluation.METRIC_NAMES},
+        )
+
+    baseline = _baseline(
+        tmp_path / "baseline.json",
+        {name: 0.8 for name in evaluation.METRIC_NAMES},
+    )
+    monkeypatch.setattr(evaluation, "run_evaluation", fake_run)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "evaluate",
+            "--baseline-file",
+            str(baseline),
+            "--output",
+            str(tmp_path / "out.json"),
+        ],
+    )
+    assert evaluation.main() == expected_exit

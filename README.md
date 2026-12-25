@@ -93,7 +93,7 @@ List or delete documents with `GET /documents` and `DELETE /documents/{id}`. Int
 The 30 cases in `data/evaluation_cases.jsonl` include input, expected answer, expected retrieval context, and category. The runner calls the running API and makes real DeepEval judge calls through OpenRouter using the configured chat model; provider calls may incur charges. OpenRouter's OpenAI-compatible base URL supports the SDK clients used here for chat and embeddings. Check the [OpenRouter embeddings docs](https://openrouter.ai/docs/api_reference/embeddings) for available embedding models and the [quickstart](https://openrouter.ai/docs/quickstart) for API setup.
 
 ```powershell
-# Record a baseline report (the --baseline run itself is not threshold-gated)
+# Record a baseline report; its passed value reflects metric thresholds only
 uv run python -m app.evaluate --baseline
 # Or in Docker, where uv is available in the app image:
 docker compose exec app uv run --no-sync python -m app.evaluate --baseline
@@ -102,7 +102,21 @@ docker compose exec app uv run --no-sync python -m app.evaluate --baseline
 docker compose exec app uv run --no-sync python -m app.evaluate --tolerance 0.05
 ```
 
-Each JSON report has a run ID, dataset SHA-256, model settings, case-level metric scores and explanations, pass status, latency means/p95, token totals, optional total estimated cost, and regression deltas. A failed metric or a mean metric drop larger than tolerance exits nonzero. `--output path.json`, `--baseline-file path.json`, and `--threshold 0.75` configure report paths and gates.
+Each JSON report has a run ID, creation time, dataset path/SHA-256/case count, model settings, retrieval mode, thresholds, case-level metric results, latency means/p95, token totals, optional estimated cost, baseline ID, metric deltas, and regression failures. `metric_thresholds_passed` reports the metric gate, `regression_passed` reports the baseline comparison (`null` for a baseline run), and `passed` is the overall result. A normal run passes only when both applicable checks pass; the CLI exits 0 for pass, 1 for a quality/regression failure, and 2 when the runner itself cannot complete.
+
+Each metric result has `status: "completed"` with a numeric score, or `status: "error"` with a `null` score, `error_type`, and provider/metric error reason. Execution errors are not treated as zero scores, and other metrics and cases continue. The CLI prints `METRIC ERROR` separately from `THRESHOLD FAIL` so provider issues are easy to distinguish from evaluated quality failures. Mean scores omit errored executions; any metric execution error still fails the threshold gate. If pricing is unset, estimated cost stays `null`.
+
+Use these repeatable commands from the repository root:
+
+```powershell
+# Baseline: metric thresholds apply; regression_passed is null
+docker compose exec app uv run --no-sync python -m app.evaluate --baseline
+
+# Normal run: metric thresholds and regression comparison both apply
+docker compose exec app uv run --no-sync python -m app.evaluate --tolerance 0.05
+```
+
+The automated suite covers API validation and document operations, mocked ingestion, extraction/chunking/retrieval/cost behavior, dataset validation, all four metrics and execution errors, report gates, client reuse, and HTTP error messages. The PostgreSQL integration check remains optional and verifies pgvector, the HNSW cosine index, and vector query compatibility when `TEST_DATABASE_URL` is set.
 
 ## Testing and local development
 
@@ -114,7 +128,7 @@ uv run alembic upgrade head
 uv run uvicorn app.main:app --reload
 ```
 
-Tests for chunking, pricing, dataset integrity, regression logic, and API behavior use no model provider. The PostgreSQL extension integration test is skipped unless `TEST_DATABASE_URL` is set. For a database-backed run, start Compose, then set `$env:TEST_DATABASE_URL = 'postgresql+asyncpg://rag:rag@localhost:5432/rag_eval'` before `uv run pytest -q`. `uv.lock` pins the resolved dependency graph.
+Tests for chunking, pricing, dataset integrity, regression logic, and API behavior use no model provider. The PostgreSQL integration test is skipped unless `TEST_DATABASE_URL` is set. For a database-backed run, start Compose, then set `$env:TEST_DATABASE_URL = 'postgresql+asyncpg://rag:rag@localhost:5432/rag_eval'` before `uv run pytest -q`. `uv.lock` pins the resolved dependency graph.
 
 ## Troubleshooting
 
@@ -124,5 +138,5 @@ Tests for chunking, pricing, dataset integrity, regression logic, and API behavi
 - **Embedding dimension error:** keep the configured model dimension and migration vector dimension aligned; changing dimensions requires a deliberate schema migration and re-ingestion.
 - **Empty retrieval:** upload documents before querying and confirm ingestion returned a nonzero `chunk_count`.
 - **Evaluation baseline missing:** run the baseline command first against normal retrieval.
-- **Evaluation failures:** inspect the case-level `reason` fields in the emitted report; model judge scores vary, so use a stable model and explicit threshold for comparisons.
+- **Evaluation failures:** inspect `passed`, `metric_thresholds_passed`, and `regression_passed`. Review `cases[].metrics` for completed score/reason results; `status: "error"` and `error_type` indicate metric execution/provider problems, while `THRESHOLD FAIL` indicates a completed score below threshold. Model judge scores vary, so use a stable model and explicit threshold for comparisons.
 - **Cost is null:** set both model pricing environment values using the selected model's current published prices.

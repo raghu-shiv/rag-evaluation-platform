@@ -39,15 +39,15 @@ Point out the answer, retrieved contexts, cosine scores, timing fields, and toke
 docker compose exec app uv run --no-sync python -m app.evaluate --baseline
 ```
 
-This runs all 30 cases through the real API and evaluates four DeepEval metrics. It writes `reports/baseline.json`. The configured OpenRouter chat model also serves as the DeepEval judge and still reports threshold status for the baseline.
+This runs all 30 cases through the real API and evaluates four DeepEval metrics. It writes `reports/baseline.json`. The configured OpenRouter chat model also serves as the DeepEval judge. Baseline `regression_passed` is null and `passed` reflects whether metric thresholds passed.
 
 ## 5. View metric results
 
 ```powershell
-Get-Content reports/baseline.json | ConvertFrom-Json | Select-Object run_id,passed,metric_means,latency_ms,token_usage,estimated_cost_usd | ConvertTo-Json -Depth 8
+Get-Content reports/baseline.json | ConvertFrom-Json | Select-Object run_id,metric_thresholds_passed,regression_passed,passed,metric_means,metric_execution_statuses,latency_ms,token_usage,estimated_cost_usd | ConvertTo-Json -Depth 8
 ```
 
-Detailed results and reasons are in each entry under `cases[].metrics`. The JSON output includes per-case timing and tokens.
+Detailed results and reasons are in each entry under `cases[].metrics`. A completed metric has a score; an execution error has `status: "error"`, a null score, `error_type`, and a reason. The CLI prints execution errors separately from threshold failures and continues evaluating the other metrics and cases. Overall `passed` is true only when metric thresholds pass and, for normal runs, the baseline comparison passes. Reports include per-case timing and token usage.
 
 ## 6. Introduce retrieval degradation
 
@@ -71,7 +71,7 @@ docker compose exec app uv run --no-sync python -m app.evaluate --tolerance 0.05
 $LASTEXITCODE
 ```
 
-The runner should exit nonzero when metric thresholds fail or average metrics regress past tolerance. Inspect the generated `reports/evaluation-*.json` for failed case IDs, metric reasons, baseline run ID, and metric deltas. LLM judge variability means exact numeric scores can vary; the deliberately empty contexts produce the retrieval regression signal.
+The runner should exit nonzero when metric thresholds fail or average metrics regress past tolerance. Inspect the generated `reports/evaluation-*.json` fields `metric_thresholds_passed`, `regression_passed`, and `passed`, plus failed case IDs, metric reasons, baseline run ID, and metric deltas. Execution errors appear as metric errors and never as fabricated zero scores. LLM judge variability means exact numeric scores can vary; the deliberately empty contexts produce the retrieval regression signal.
 
 ## 8. Review latency and cost, then restore
 
