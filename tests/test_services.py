@@ -277,6 +277,92 @@ async def test_query_normal_mode_retrieves_context_with_mocked_dependencies(monk
 
 
 @pytest.mark.asyncio
+async def test_query_normal_mode_preserves_successful_empty_retrieval(monkeypatch):
+    calls = {"embedded": [], "retrieval": [], "answer_contexts": None}
+
+    class FakeProvider:
+        last_embedding_tokens = 3
+
+        async def embed(self, texts):
+            calls["embedded"].extend(texts)
+            return [[0.2, 0.3]]
+
+        async def answer(self, question, contexts):
+            calls["answer_contexts"] = contexts
+            return "I cannot answer from the available source.", {
+                "prompt_tokens": 2,
+                "completion_tokens": 3,
+                "total_tokens": 5,
+            }
+
+    async def empty_retrieve(session, vector, top_k):
+        calls["retrieval"].append((vector, top_k))
+        return []
+
+    monkeypatch.setattr("app.services.settings.retrieval_mode", "normal")
+    monkeypatch.setattr("app.services.settings.default_top_k", 4)
+    monkeypatch.setattr("app.services.OpenRouterProvider", FakeProvider)
+    monkeypatch.setattr("app.services.retrieve", empty_retrieve)
+    result = await query(object(), "question", top_k=2)
+
+    assert calls == {
+        "embedded": ["question"],
+        "retrieval": [([0.2, 0.3], 2)],
+        "answer_contexts": [],
+    }
+    assert result.contexts == []
+    assert result.usage["embedding_tokens"] == 3
+
+
+@pytest.mark.asyncio
+async def test_query_normal_mode_propagates_retrieval_infrastructure_errors(monkeypatch):
+    calls = {"answered": False}
+
+    class FakeProvider:
+        last_embedding_tokens = 1
+
+        async def embed(self, texts):
+            return [[0.1, 0.2]]
+
+        async def answer(self, question, contexts):
+            calls["answered"] = True
+            return "answer", {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+
+    async def failed_retrieve(session, vector, top_k):
+        raise RuntimeError("database unavailable")
+
+    monkeypatch.setattr("app.services.settings.retrieval_mode", "normal")
+    monkeypatch.setattr("app.services.OpenRouterProvider", FakeProvider)
+    monkeypatch.setattr("app.services.retrieve", failed_retrieve)
+
+    with pytest.raises(RuntimeError, match="database unavailable"):
+        await query(object(), "question")
+    assert calls["answered"] is False
+
+
+@pytest.mark.asyncio
+async def test_query_normal_mode_propagates_embedding_errors(monkeypatch):
+    calls = {"answered": False}
+
+    class FailingEmbeddingProvider:
+        last_embedding_tokens = 0
+
+        async def embed(self, texts):
+            raise RuntimeError("embedding provider unavailable")
+
+        async def answer(self, question, contexts):
+            calls["answered"] = True
+            return "answer", {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+
+    monkeypatch.setattr("app.services.settings.retrieval_mode", "normal")
+    monkeypatch.setattr("app.services.OpenRouterProvider", FailingEmbeddingProvider)
+
+    with pytest.raises(RuntimeError, match="embedding provider unavailable"):
+        await query(object(), "question")
+    assert calls["answered"] is False
+
+
+@pytest.mark.asyncio
 async def test_query_fixture_returns_relevant_and_irrelevant_passages_from_multiple_documents(
     monkeypatch,
 ):

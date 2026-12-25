@@ -47,7 +47,7 @@ CORE_METRIC_NAMES = (
 ANSWER_CORRECTNESS_NAME = "answer_correctness"
 ABSTENTION_METRIC_NAMES = ("abstention_behavior", "source_absence_communication")
 METRIC_NAMES = (*CORE_METRIC_NAMES, ANSWER_CORRECTNESS_NAME, *ABSTENTION_METRIC_NAMES)
-EVALUATION_POLICY_VERSION = "4"
+EVALUATION_POLICY_VERSION = "5"
 VALID_ANSWERABILITY = {"answerable", "unanswerable"}
 VALID_POLARITIES = {"affirmative", "negative", "not_applicable"}
 
@@ -110,6 +110,30 @@ class MetricResult(TypedDict):
     passed: bool | None
     reason: str
     error_type: NotRequired[str]
+
+
+class ContextualPrecisionVerdictCountError(RuntimeError):
+    """The judge returned a different number of verdicts than retrieved nodes."""
+
+
+class CardinalityValidatedContextualPrecisionMetric(ContextualPrecisionMetric):
+    """Contextual Precision that rejects verdicts that cannot map to retrieved nodes."""
+
+    def set_expected_retrieval_context_count(self, count: int) -> None:
+        self._expected_retrieval_context_count = count
+
+    def _calculate_score(self) -> float:
+        expected = getattr(self, "_expected_retrieval_context_count", None)
+        verdicts = getattr(self, "verdicts", None)
+        if expected is not None:
+            observed = len(verdicts) if isinstance(verdicts, list) else None
+            if observed != expected:
+                raise ContextualPrecisionVerdictCountError(
+                    "Contextual Precision verdict count mismatch: "
+                    f"expected {expected} verdict(s) for retrieved contexts, "
+                    f"received {observed}."
+                )
+        return super()._calculate_score()
 
 
 class EvaluationRequestError(RuntimeError):
@@ -194,7 +218,13 @@ def evaluation_execution_plan(cases: list[dict[str, Any]]) -> dict[str, Any]:
         "applicable_metric_executions": applicable,
         "skipped_metrics_by_case": skipped,
         "total_expected_metric_measure_calls": sum(applicable.values()),
-        "note": "Metric measure calls are not a count of provider requests.",
+        "preflight_is_upper_bound": True,
+        "retrieval_context_dependent_metrics": ["faithfulness", "contextual_precision"],
+        "note": (
+            "Preflight count is an upper bound assuming retrieved contexts are available; "
+            "runtime counts may be lower when Faithfulness or Contextual Precision is not "
+            "applicable. Metric measure calls are not a count of provider requests."
+        ),
     }
 
 
@@ -222,7 +252,7 @@ def make_metrics(threshold: float, judge: GPTModel | None = None):
             model=judge,
             evaluation_template=RAGAnswerRelevancyTemplate,
         ),
-        "contextual_precision": ContextualPrecisionMetric(
+        "contextual_precision": CardinalityValidatedContextualPrecisionMetric(
             threshold=threshold,
             model=judge,
             evaluation_template=RAGContextualPrecisionTemplate,
@@ -283,7 +313,25 @@ def evaluate_metrics(
 ) -> dict[str, MetricResult]:
     case_metadata = case_metadata or {"answerability": "answerable"}
     results: dict[str, MetricResult] = {}
+    has_retrieval_context = bool(test_case.retrieval_context)
     for name, metric in make_metrics(threshold, judge).items():
+        if name in {"faithfulness", "contextual_precision"} and not has_retrieval_context:
+            metric_name = "Faithfulness" if name == "faithfulness" else "Contextual Precision"
+            evidence_text = (
+                "no retrieved evidence exists against which faithfulness can be evaluated"
+                if name == "faithfulness"
+                else (
+                    "no retrieved contexts were available; "
+                    "contextual precision cannot be calculated"
+                )
+            )
+            results[name] = {
+                "status": "not_applicable",
+                "score": None,
+                "passed": None,
+                "reason": f"{metric_name} is not applicable because {evidence_text}.",
+            }
+            continue
         if (
             name == "source_absence_communication"
             and case_metadata["answerability"] != "unanswerable"
@@ -295,6 +343,8 @@ def evaluate_metrics(
                 "reason": "Case is answerable; abstention checks do not apply.",
             }
             continue
+        if isinstance(metric, CardinalityValidatedContextualPrecisionMetric):
+            metric.set_expected_retrieval_context_count(len(test_case.retrieval_context or []))
         try:
             metric.measure(test_case)
             results[name] = {
@@ -423,6 +473,8 @@ def _classify_answer_correctness(
 
 def _grounding_status(metrics: dict[str, MetricResult]) -> str:
     faithfulness = metrics["faithfulness"]
+    if faithfulness["status"] == "not_applicable":
+        return "not_applicable"
     if faithfulness["status"] != "completed":
         return "judge_error"
     return "supported" if faithfulness["passed"] else "unsupported"
@@ -496,7 +548,10 @@ def _judge_inconsistencies(cases: list[dict[str, Any]], threshold: float) -> lis
         "retrieved context is irrelevant",
     )
     for case in cases:
-        for metric_name, result in case["metrics"].items():
+        case_metrics = case.get("metrics")
+        if not isinstance(case_metrics, dict):
+            continue
+        for metric_name, result in case_metrics.items():
             if result["status"] != "completed":
                 continue
             score = result["score"]
@@ -600,26 +655,153 @@ def _judge_inconsistencies(cases: list[dict[str, Any]], threshold: float) -> lis
 
 def _metric_summary(
     cases: list[dict[str, Any]],
-) -> tuple[dict[str, float | None], dict[str, dict[str, int]], bool]:
+) -> tuple[dict[str, float | None], dict[str, dict[str, Any]], bool]:
     means: dict[str, float | None] = {}
-    statuses: dict[str, dict[str, int]] = {}
+    statuses: dict[str, dict[str, Any]] = {}
     thresholds_passed = True
     for name in METRIC_NAMES:
-        results = [case["metrics"][name] for case in cases]
-        completed_scores = [r["score"] for r in results if r["status"] == "completed"]
-        errors = sum(r["status"] == "error" for r in results)
-        failures = sum(r["status"] == "completed" and not r["passed"] for r in results)
-        not_applicable = sum(r["status"] == "not_applicable" for r in results)
+        results = [case.get("metrics", {}).get(name) for case in cases]
+        completed_scores = [
+            result["score"]
+            for result in results
+            if isinstance(result, dict)
+            and result.get("status") == "completed"
+            and isinstance(result.get("score"), (int, float))
+            and not isinstance(result.get("score"), bool)
+            and math.isfinite(result["score"])
+        ]
+        errors = sum(
+            isinstance(result, dict) and result.get("status") == "error"
+            for result in results
+        )
+        failures = sum(
+            isinstance(result, dict)
+            and result.get("status") == "completed"
+            and result.get("passed") is False
+            for result in results
+        )
+        not_applicable = sum(
+            isinstance(result, dict) and result.get("status") == "not_applicable"
+            for result in results
+        )
+        missing = sum(
+            not isinstance(result, dict)
+            or result.get("status") not in {"completed", "error", "not_applicable"}
+            or (
+                result.get("status") == "completed"
+                and (
+                    not isinstance(result.get("score"), (int, float))
+                    or isinstance(result.get("score"), bool)
+                    or not math.isfinite(result["score"])
+                    or not isinstance(result.get("passed"), bool)
+                )
+            )
+            or (
+                result.get("status") == "not_applicable"
+                and (result.get("score") is not None or result.get("passed") is not None)
+            )
+            for result in results
+        )
         means[name] = statistics.mean(completed_scores) if completed_scores else None
+        applicable = len(completed_scores) + errors
+        if errors or failures or missing:
+            threshold_status = "failed"
+        elif not completed_scores:
+            threshold_status = "not_applicable"
+        else:
+            threshold_status = "passed"
         statuses[name] = {
             "completed": len(completed_scores),
             "errors": errors,
             "threshold_failures": failures,
             "not_applicable": not_applicable,
+            "missing": missing,
+            "applicable_denominator": applicable,
+            "mean_denominator": len(completed_scores),
+            "case_count": len(cases),
+            "threshold_status": threshold_status,
         }
-        if errors or failures:
+        if threshold_status == "failed" or (
+            threshold_status == "not_applicable" and name != "source_absence_communication"
+        ):
             thresholds_passed = False
     return means, statuses, thresholds_passed
+
+
+def _retrieval_coverage_summary(cases: list[dict[str, Any]]) -> dict[str, Any]:
+    per_case: list[dict[str, Any]] = []
+    for case in cases:
+        answerability = case.get("answerability", "unknown")
+        contexts = case.get("retrieval_context")
+        context_count = len(contexts) if isinstance(contexts, list) else None
+        if answerability == "unanswerable":
+            status = "not_applicable"
+            reason = "Retrieval coverage applies only to answerable evaluation cases."
+        elif answerability == "answerable" and context_count is not None and context_count > 0:
+            status = "passed"
+            reason = "At least one retrieved context is available for this answerable case."
+        else:
+            status = "failed"
+            if answerability != "answerable":
+                reason = (
+                    "Answerability metadata is missing or invalid; "
+                    "retrieval coverage cannot pass."
+                )
+            elif context_count is None:
+                reason = "Retrieved context count is unavailable for this answerable case."
+            else:
+                reason = "Answerable case has no retrieved contexts."
+        per_case.append(
+            {
+                "case_id": case.get("case_id"),
+                "expected_answerability": answerability,
+                "actual_context_count": context_count,
+                "status": status,
+                "reason": reason,
+            }
+        )
+    failures = [result for result in per_case if result["status"] == "failed"]
+    applicable_count = sum(result["status"] != "not_applicable" for result in per_case)
+    passed_count = sum(result["status"] == "passed" for result in per_case)
+    not_applicable_count = len(per_case) - applicable_count
+    return {
+        "status": "failed" if failures else "passed" if applicable_count else "not_applicable",
+        "passed": not failures,
+        "case_count": len(per_case),
+        "applicable_case_count": applicable_count,
+        "passed_case_count": passed_count,
+        "failed_case_count": len(failures),
+        "not_applicable_case_count": not_applicable_count,
+        "cases": per_case,
+        "failed_cases": failures,
+    }
+
+
+def _finalize_execution_plan(
+    plan: dict[str, Any], records: list[dict[str, Any]]
+) -> dict[str, Any]:
+    """Add observed metric calls and skipped cases after retrieval has completed."""
+    actual_calls: dict[str, int] = {}
+    actual_skipped: dict[str, list[str]] = {name: [] for name in METRIC_NAMES}
+    for name in METRIC_NAMES:
+        actual_calls[name] = 0
+    for case in records:
+        for name in METRIC_NAMES:
+            result = case.get("metrics", {}).get(name)
+            if not isinstance(result, dict) or result.get("status") == "not_applicable":
+                actual_skipped[name].append(case.get("case_id", "unknown"))
+            elif result.get("status") in {"completed", "error"}:
+                actual_calls[name] += 1
+    return {
+        **plan,
+        "preflight_is_upper_bound": True,
+        "retrieval_context_dependent_metrics": ["faithfulness", "contextual_precision"],
+        "actual_metric_measure_calls_by_metric": actual_calls,
+        "actual_total_metric_measure_calls": sum(actual_calls.values()),
+        "actual_skipped_metrics_by_case": {
+            name: case_ids for name, case_ids in actual_skipped.items() if case_ids
+        },
+    }
 
 
 def _set_overall_status(report: dict[str, Any], regression_passed: bool | None) -> None:
@@ -637,13 +819,32 @@ def _set_overall_status(report: dict[str, Any], regression_passed: bool | None) 
     report["passed"] = checks_passed
 
 
-def _quality_gate(records: list[dict[str, Any]], metric_thresholds_passed: bool) -> dict[str, Any]:
+def _quality_gate(
+    records: list[dict[str, Any]],
+    metric_thresholds_passed: bool,
+    retrieval_coverage: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     metric_threshold_failures: list[dict[str, Any]] = []
     answer_correctness_failures: list[dict[str, Any]] = []
     abstention_failures: list[dict[str, Any]] = []
     judge_execution_errors: list[dict[str, Any]] = []
+    missing_metric_results: list[dict[str, str]] = []
+    metric_applicable_results = dict.fromkeys(METRIC_NAMES, 0)
     for case in records:
-        for name, result in case["metrics"].items():
+        metrics = case.get("metrics")
+        if not isinstance(metrics, dict):
+            metrics = {}
+        for name in METRIC_NAMES:
+            result = metrics.get(name)
+            if not isinstance(result, dict) or result.get("status") not in {
+                "completed",
+                "error",
+                "not_applicable",
+            }:
+                missing_metric_results.append({"case_id": case["case_id"], "metric": name})
+                continue
+            if result["status"] in {"completed", "error"}:
+                metric_applicable_results[name] += 1
             if result["status"] == "error":
                 judge_execution_errors.append(
                     {
@@ -661,15 +862,15 @@ def _quality_gate(records: list[dict[str, Any]], metric_thresholds_passed: bool)
                     "reason": result["reason"],
                 }
                 metric_threshold_failures.append(failure)
-        classification = case["answer_correctness_class"]
+        classification = case.get("answer_correctness_class", "judge_error")
         if classification != "correct":
-            correctness_result = case["metrics"][ANSWER_CORRECTNESS_NAME]
+            correctness_result = metrics.get(ANSWER_CORRECTNESS_NAME, {})
             answer_correctness_failures.append(
                 {
                     "case_id": case["case_id"],
                     "metric": ANSWER_CORRECTNESS_NAME,
-                    "score": correctness_result["score"],
-                    "reason": correctness_result["reason"],
+                    "score": correctness_result.get("score"),
+                    "reason": correctness_result.get("reason", "Metric result is missing."),
                     "classification": classification,
                 }
             )
@@ -683,13 +884,20 @@ def _quality_gate(records: list[dict[str, Any]], metric_thresholds_passed: bool)
                     "failures": deterministic["failures"],
                 }
             )
-        abstention = case["abstention_correctness"]
+        abstention = case.get("abstention_correctness", {"status": "error", "reason": "missing"})
         if abstention["status"] == "error":
             abstention_failures.append({"case_id": case["case_id"], "reason": abstention["reason"]})
         elif abstention["status"] == "completed" and not abstention["passed"]:
             abstention_failures.append({"case_id": case["case_id"], "reason": abstention["reason"]})
+    non_applicable_metrics = [
+        name
+        for name, count in metric_applicable_results.items()
+        if count == 0 and name != "source_absence_communication"
+    ]
+    retrieval_coverage = retrieval_coverage or _retrieval_coverage_summary(records)
+    retrieval_coverage_failures = retrieval_coverage.get("failed_cases", [])
     all_inconsistencies = _judge_inconsistencies(
-        records, records[0]["metric_threshold"] if records else 0.7
+        records, records[0].get("metric_threshold", 0.7) if records else 0.7
     )
     unresolved_inconsistencies = [
         item for item in all_inconsistencies if item["category"] != "legitimate_metric_failure"
@@ -698,8 +906,13 @@ def _quality_gate(records: list[dict[str, Any]], metric_thresholds_passed: bool)
     abstention_passed = not abstention_failures
     judge_errors_passed = not judge_execution_errors
     judge_consistency_passed = not unresolved_inconsistencies
+    metric_results_complete_passed = not missing_metric_results
+    metric_applicability_passed = not non_applicable_metrics
     checks = {
         "metric_thresholds_passed": metric_thresholds_passed,
+        "metric_results_complete_passed": metric_results_complete_passed,
+        "metric_applicability_passed": metric_applicability_passed,
+        "retrieval_coverage_passed": not retrieval_coverage_failures,
         "answer_correctness_passed": answer_correctness_passed,
         "abstention_passed": abstention_passed,
         "judge_execution_errors_passed": judge_errors_passed,
@@ -708,6 +921,9 @@ def _quality_gate(records: list[dict[str, Any]], metric_thresholds_passed: bool)
     return {
         "checks": checks,
         "metric_threshold_failures": metric_threshold_failures,
+        "missing_metric_results": missing_metric_results,
+        "metrics_without_applicable_results": non_applicable_metrics,
+        "retrieval_coverage_failures": retrieval_coverage_failures,
         "answer_correctness_failures": answer_correctness_failures,
         "abstention_failures": abstention_failures,
         "judge_execution_errors": judge_execution_errors,
@@ -716,6 +932,11 @@ def _quality_gate(records: list[dict[str, Any]], metric_thresholds_passed: bool)
         "passed": all(checks.values()),
         "rules": [
             "Every applicable metric result must complete and pass its configured threshold.",
+            "A metric with no applicable completed or error result cannot satisfy its threshold.",
+            "Missing metric results fail the gate rather than being treated as not applicable.",
+            "Every answerable case must return at least one retrieval context.",
+            "Empty retrieval for a genuinely unanswerable case is not a "
+            "retrieval-coverage failure.",
             "Answer correctness and applicable abstention checks must pass.",
             "Judge execution errors fail the gate.",
             "A flagged judge inconsistency requires adjudication and fails the gate "
@@ -783,6 +1004,16 @@ async def run_evaluation(base_url: str, dataset_path: Path, threshold: float) ->
             grounding_status = _grounding_status(metric_results)
             deterministic_validation = _deterministic_answer_validation(item, query_result.answer)
             abstention_result = _abstention_summary(metric_results, item["answerability"])
+            retrieval_context = [ctx.content for ctx in query_result.contexts]
+            retrieval_coverage_case = _retrieval_coverage_summary(
+                [
+                    {
+                        "case_id": case_id,
+                        "answerability": item["answerability"],
+                        "retrieval_context": retrieval_context,
+                    }
+                ]
+            )["cases"][0]
             records.append(
                 {
                     "case_id": case_id,
@@ -795,10 +1026,11 @@ async def run_evaluation(base_url: str, dataset_path: Path, threshold: float) ->
                     "forbidden_claims": item.get("forbidden_claims", []),
                     "actual_output": query_result.answer,
                     "expected_context": item["expected_context"],
-                    "retrieval_context": [ctx.content for ctx in query_result.contexts],
+                    "retrieval_context": retrieval_context,
                     "actual_retrieval_context": [
                         ctx.model_dump(mode="json") for ctx in query_result.contexts
                     ],
+                    "retrieval_coverage": retrieval_coverage_case,
                     "answer_correctness_class": answer_correctness_class,
                     "grounding_status": grounding_status,
                     "deterministic_answer_validation": deterministic_validation,
@@ -816,6 +1048,8 @@ async def run_evaluation(base_url: str, dataset_path: Path, threshold: float) ->
             logger.info("evaluated case %s", case_id)
 
     means, metric_statuses, metric_thresholds_passed = _metric_summary(records)
+    execution_plan = _finalize_execution_plan(execution_plan, records)
+    retrieval_coverage = _retrieval_coverage_summary(records)
     inconsistencies = _judge_inconsistencies(records, threshold)
     latencies = {
         key: {
@@ -869,6 +1103,7 @@ async def run_evaluation(base_url: str, dataset_path: Path, threshold: float) ->
         "metric_thresholds": {name: threshold for name in METRIC_NAMES},
         "metric_means": means,
         "metric_execution_statuses": metric_statuses,
+        "retrieval_coverage": retrieval_coverage,
         "metric_thresholds_passed": metric_thresholds_passed,
         "regression_passed": None,
         "baseline_run_id": None,
@@ -890,7 +1125,9 @@ async def run_evaluation(base_url: str, dataset_path: Path, threshold: float) ->
         "cases": records,
         "regression_comparison": None,
     }
-    report["quality_gate"] = _quality_gate(records, metric_thresholds_passed)
+    report["quality_gate"] = _quality_gate(
+        records, metric_thresholds_passed, retrieval_coverage
+    )
     _set_overall_status(report, None)
     return report
 

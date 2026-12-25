@@ -342,7 +342,7 @@ def test_all_four_deepeval_metrics_use_openrouter_configuration(monkeypatch):
     for metric_name in (
         "FaithfulnessMetric",
         "AnswerRelevancyMetric",
-        "ContextualPrecisionMetric",
+        "CardinalityValidatedContextualPrecisionMetric",
         "ContextualRecallMetric",
         "GEval",
     ):
@@ -367,7 +367,9 @@ def test_all_four_deepeval_metrics_use_openrouter_configuration(monkeypatch):
         options for name, options in metric_calls if name == "AnswerRelevancyMetric"
     )
     contextual_precision_options = next(
-        options for name, options in metric_calls if name == "ContextualPrecisionMetric"
+        options
+        for name, options in metric_calls
+        if name == "CardinalityValidatedContextualPrecisionMetric"
     )
     assert answer_relevancy_options["evaluation_template"] is evaluation.RAGAnswerRelevancyTemplate
     assert (
@@ -420,7 +422,9 @@ def test_successful_metric_results_have_completed_status(monkeypatch):
         "make_metrics",
         lambda threshold, judge: {name: _Metric() for name in evaluation.METRIC_NAMES},
     )
-    test_case = LLMTestCase(input="q", actual_output="a", expected_output="a")
+    test_case = LLMTestCase(
+        input="q", actual_output="a", expected_output="a", retrieval_context=["ctx"]
+    )
     results = evaluation.evaluate_metrics(test_case, 0.7, judge=object())
     assert all(
         results[name]["status"] == "completed"
@@ -432,6 +436,8 @@ def test_successful_metric_results_have_completed_status(monkeypatch):
     )
     assert results["abstention_behavior"]["status"] == "completed"
     assert results["source_absence_communication"]["status"] == "not_applicable"
+    assert results["faithfulness"]["status"] == "completed"
+    assert results["contextual_precision"]["status"] == "completed"
     assert all("error_type" not in result for result in results.values())
 
 
@@ -463,6 +469,86 @@ def test_unanswerable_case_runs_source_absence_metric(monkeypatch):
     assert "abstention_behavior" in measured
     assert "source_absence_communication" in measured
     assert results["source_absence_communication"]["status"] == "completed"
+    assert results["faithfulness"]["status"] == "not_applicable"
+    assert results["contextual_precision"]["status"] == "not_applicable"
+
+
+@pytest.mark.parametrize(
+    ("answerability", "source_absence_status"),
+    [("answerable", "not_applicable"), ("unanswerable", "completed")],
+)
+def test_empty_retrieval_skips_only_evidence_dependent_metrics(
+    monkeypatch, answerability, source_absence_status
+):
+    measured = []
+
+    class ObservedMetric(_Metric):
+        def __init__(self, name):
+            super().__init__()
+            self.name = name
+
+        def measure(self, test_case):
+            measured.append(self.name)
+
+    metric_map = {name: ObservedMetric(name) for name in evaluation.METRIC_NAMES}
+    monkeypatch.setattr(evaluation, "make_metrics", lambda threshold, judge: metric_map)
+    test_case = LLMTestCase(
+        input="question",
+        actual_output="answer",
+        expected_output="expected answer",
+        retrieval_context=[],
+    )
+    results = evaluation.evaluate_metrics(
+        test_case,
+        0.7,
+        judge=object(),
+        case_metadata={"answerability": answerability},
+    )
+
+    assert "faithfulness" not in measured
+    assert "contextual_precision" not in measured
+    assert results["faithfulness"]["status"] == "not_applicable"
+    assert "no retrieved evidence exists" in results["faithfulness"]["reason"]
+    assert results["faithfulness"]["score"] is None
+    assert results["faithfulness"]["passed"] is None
+    assert results["contextual_precision"]["status"] == "not_applicable"
+    assert "no retrieved contexts were available" in results["contextual_precision"]["reason"]
+    assert results["contextual_precision"]["score"] is None
+    assert results["contextual_precision"]["passed"] is None
+    assert results["abstention_behavior"]["status"] == "completed"
+    assert results["source_absence_communication"]["status"] == source_absence_status
+    if answerability == "unanswerable":
+        assert "abstention_behavior" in measured
+        assert "source_absence_communication" in measured
+
+
+def test_contextual_precision_verdict_count_mismatch_is_metric_error(monkeypatch):
+    class MismatchedContextualPrecision(
+        evaluation.CardinalityValidatedContextualPrecisionMetric
+    ):
+        def measure(self, test_case):
+            self.verdicts = [object(), object()]
+            self.score = self._calculate_score()
+
+    metric = object.__new__(MismatchedContextualPrecision)
+    metric_map = {name: _Metric() for name in evaluation.METRIC_NAMES}
+    metric_map["contextual_precision"] = metric
+    monkeypatch.setattr(evaluation, "make_metrics", lambda threshold, judge: metric_map)
+    test_case = LLMTestCase(
+        input="question",
+        actual_output="answer",
+        expected_output="expected answer",
+        retrieval_context=["one retrieved node"],
+    )
+
+    results = evaluation.evaluate_metrics(test_case, 0.7, judge=object())
+
+    assert results["contextual_precision"]["status"] == "error"
+    assert results["contextual_precision"]["error_type"] == "ContextualPrecisionVerdictCountError"
+    assert results["contextual_precision"]["score"] is None
+    assert results["contextual_precision"]["passed"] is False
+    assert "expected 1 verdict(s)" in results["contextual_precision"]["reason"]
+    assert "received 2" in results["contextual_precision"]["reason"]
 
 
 def test_metric_exception_is_error_null_score_and_other_metrics_continue(monkeypatch):
@@ -475,7 +561,9 @@ def test_metric_exception_is_error_null_score_and_other_metrics_continue(monkeyp
     }
     monkeypatch.setattr(evaluation, "make_metrics", lambda threshold, judge: metric_map)
     monkeypatch.setattr(_Metric, "measure", lambda self, case: self.error and _raise(self.error))
-    test_case = LLMTestCase(input="q", actual_output="a", expected_output="a")
+    test_case = LLMTestCase(
+        input="q", actual_output="a", expected_output="a", retrieval_context=["ctx"]
+    )
     results = evaluation.evaluate_metrics(test_case, 0.7, judge=object())
     calls.extend(results)
     assert len(calls) == len(evaluation.METRIC_NAMES)
@@ -526,9 +614,57 @@ def test_metric_summary_does_not_turn_execution_errors_into_zero_scores():
         "errors": 1,
         "threshold_failures": 0,
         "not_applicable": 0,
+        "missing": 0,
+        "applicable_denominator": 1,
+        "mean_denominator": 0,
+        "case_count": 1,
+        "threshold_status": "failed",
     }
     assert statuses["source_absence_communication"]["not_applicable"] == 1
+    assert statuses["answer_relevancy"]["mean_denominator"] == 1
     assert passed is False
+
+
+def test_not_applicable_metrics_are_excluded_and_cannot_satisfy_thresholds():
+    cases = [
+        {
+            "metrics": {
+                name: {
+                    "status": "not_applicable",
+                    "score": None,
+                    "passed": None,
+                    "reason": "no retrieved evidence",
+                }
+                for name in evaluation.METRIC_NAMES
+            }
+        }
+    ]
+    means, statuses, passed = evaluation._metric_summary(cases)
+    assert means["faithfulness"] is None
+    assert statuses["faithfulness"]["mean_denominator"] == 0
+    assert statuses["faithfulness"]["not_applicable"] == 1
+    assert statuses["faithfulness"]["threshold_status"] == "not_applicable"
+    assert statuses["source_absence_communication"]["threshold_status"] == "not_applicable"
+    assert passed is False
+
+
+def test_missing_metric_results_fail_aggregation_and_quality_gate():
+    cases = [{"metrics": {}}]
+    means, statuses, passed = evaluation._metric_summary(cases)
+    assert means["faithfulness"] is None
+    assert statuses["faithfulness"]["missing"] == 1
+    assert statuses["faithfulness"]["threshold_status"] == "failed"
+    assert passed is False
+    record = {
+        "case_id": "missing-metrics",
+        "answerability": "answerable",
+        "retrieval_context": [],
+        "metrics": {},
+    }
+    gate = evaluation._quality_gate([record], metric_thresholds_passed=False)
+    assert len(gate["missing_metric_results"]) == len(evaluation.METRIC_NAMES)
+    assert gate["checks"]["metric_results_complete_passed"] is False
+    assert gate["passed"] is False
 
 
 @pytest.mark.parametrize(
@@ -1238,6 +1374,86 @@ def test_quality_gate_separates_metric_execution_errors():
 
 
 @pytest.mark.parametrize(
+    ("answerability", "contexts", "expected_coverage_status"),
+    [
+        ("answerable", [], "failed"),
+        ("unanswerable", [], "not_applicable"),
+        ("answerable", ["supporting passage"], "passed"),
+    ],
+)
+def test_retrieval_coverage_is_an_independent_quality_gate_check(
+    answerability, contexts, expected_coverage_status
+):
+    metrics = {
+        name: {
+            "status": "completed",
+            "score": 0.9,
+            "passed": True,
+            "reason": "ok",
+        }
+        for name in evaluation.METRIC_NAMES
+    }
+    if not contexts:
+        for name in ("faithfulness", "contextual_precision"):
+            metrics[name] = {
+                "status": "not_applicable",
+                "score": None,
+                "passed": None,
+                "reason": "no retrieved evidence",
+            }
+    if answerability == "answerable":
+        metrics["source_absence_communication"] = {
+            "status": "not_applicable",
+            "score": None,
+            "passed": None,
+            "reason": "answerable case",
+        }
+    record = {
+        "case_id": "coverage-case",
+        "metric_threshold": 0.7,
+        "answerability": answerability,
+        "expected_answer_polarity": "not_applicable",
+        "expected_output": "Expected answer",
+        "actual_output": "Actual answer",
+        "expected_context": "Supporting passage",
+        "retrieval_context": contexts,
+        "metrics": metrics,
+        "answer_correctness_class": "correct",
+        "deterministic_answer_validation": {"status": "passed", "failures": []},
+        "abstention_correctness": {
+            "status": "completed",
+            "passed": True,
+            "reason": "response behavior passed",
+        },
+    }
+    coverage = evaluation._retrieval_coverage_summary([record])
+    gate = evaluation._quality_gate(
+        [record], metric_thresholds_passed=True, retrieval_coverage=coverage
+    )
+
+    assert coverage["cases"][0]["status"] == expected_coverage_status
+    assert coverage["cases"][0]["expected_answerability"] == answerability
+    assert coverage["cases"][0]["actual_context_count"] == len(contexts)
+    if answerability == "answerable" and not contexts:
+        assert coverage["failed_cases"] == [
+            {
+                "case_id": "coverage-case",
+                "expected_answerability": "answerable",
+                "actual_context_count": 0,
+                "status": "failed",
+                "reason": "Answerable case has no retrieved contexts.",
+            }
+        ]
+        assert gate["checks"]["retrieval_coverage_passed"] is False
+        assert gate["passed"] is False
+    elif answerability == "unanswerable":
+        assert coverage["failed_cases"] == []
+        assert gate["checks"]["retrieval_coverage_passed"] is True
+    else:
+        assert gate["checks"]["retrieval_coverage_passed"] is True
+
+
+@pytest.mark.parametrize(
     ("metric_pass", "baseline_means", "current_means", "expected_regression", "expected_pass"),
     [
         (True, 0.8, 0.8, True, True),
@@ -1465,6 +1681,54 @@ async def test_evaluation_reuses_one_httpx_client_sequentially(tmp_path, monkeyp
         == 18
     )
     json.dumps(report)
+
+
+@pytest.mark.asyncio
+async def test_normal_mode_empty_context_report_fails_answerable_retrieval_coverage(
+    tmp_path, monkeypatch
+):
+    _mock_runner_dependencies(monkeypatch)
+    dataset = _write_tiny_dataset(tmp_path / "empty-context-cases.jsonl", 1)
+
+    class EmptyContextResponse(_Response):
+        def json(self):
+            payload = super().json()
+            payload["contexts"] = []
+            return payload
+
+    class FakeClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, traceback):
+            return None
+
+        async def post(self, path, json):
+            return EmptyContextResponse(json["question"])
+
+    monkeypatch.setattr(evaluation.httpx, "AsyncClient", lambda **kwargs: FakeClient())
+    report = await evaluation.run_evaluation("http://service.test", dataset, 0.7)
+
+    case = report["cases"][0]
+    assert case["retrieval_context"] == []
+    assert case["retrieval_coverage"]["status"] == "failed"
+    assert case["metrics"]["faithfulness"]["status"] == "not_applicable"
+    assert case["metrics"]["contextual_precision"]["status"] == "not_applicable"
+    assert report["metric_means"]["faithfulness"] is None
+    assert report["metric_means"]["contextual_precision"] is None
+    assert report["metric_execution_statuses"]["faithfulness"]["mean_denominator"] == 0
+    assert report["retrieval_coverage"]["failed_cases"][0]["case_id"] == "case-0"
+    assert report["quality_gate"]["checks"]["retrieval_coverage_passed"] is False
+    assert report["passed"] is False
+    plan = report["evaluation_metadata"]["execution_plan"]
+    assert plan["total_expected_metric_measure_calls"] == 6
+    assert plan["actual_total_metric_measure_calls"] == 4
+    serialized_report = json.loads(json.dumps(report))
+    assert (
+        serialized_report["cases"][0]["metrics"]["contextual_precision"]["status"]
+        == "not_applicable"
+    )
+    assert serialized_report["retrieval_coverage"]["failed_cases"][0]["actual_context_count"] == 0
 
 
 @pytest.mark.asyncio
@@ -1833,6 +2097,16 @@ def test_rejects_dataset_mismatch(tmp_path):
     baseline = json.loads(baseline_file.read_text(encoding="utf-8"))
 
     with pytest.raises(ValueError, match="Dataset mismatch"):
+        evaluation.validate_baseline(report, baseline)
+
+
+def test_rejects_baseline_created_under_previous_empty_context_policy(tmp_path):
+    baseline_file = _baseline(tmp_path / "previous-policy-baseline.json")
+    baseline = json.loads(baseline_file.read_text(encoding="utf-8"))
+    baseline["evaluation_metadata"]["policy_version"] = "4"
+    report = _report(metric_thresholds_passed=True)
+
+    with pytest.raises(ValueError, match="Evaluation policy version mismatch"):
         evaluation.validate_baseline(report, baseline)
 
 
