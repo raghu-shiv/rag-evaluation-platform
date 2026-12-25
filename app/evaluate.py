@@ -5,6 +5,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import math
 import statistics
 import sys
 import time
@@ -22,8 +23,10 @@ from deepeval.metrics import (
 )
 from deepeval.models import GPTModel
 from deepeval.test_case import LLMTestCase
+from pydantic import ValidationError
 
 from app.config import settings
+from app.schemas import QueryResponse
 
 logger = logging.getLogger(__name__)
 METRIC_NAMES = ("faithfulness", "answer_relevancy", "contextual_precision", "contextual_recall")
@@ -148,48 +151,61 @@ async def run_evaluation(base_url: str, dataset_path: Path, threshold: float) ->
         for item in cases:
             case_id = item["id"]
             try:
-                response = await client.post("/query", json={"question": item["input"]})
+                response = await client.post(
+                    "/query",
+                    json={"question": item["input"]},
+                )
                 response.raise_for_status()
-                result = response.json()
+
+                query_result = QueryResponse.model_validate(response.json())
+
             except httpx.HTTPStatusError as exc:
                 detail = exc.response.text[:500]
+
                 raise EvaluationRequestError(
-                    f"Query failed for case '{case_id}': HTTP {exc.response.status_code}: {detail}"
+                    f"Query failed for case '{case_id}': "
+                    f"HTTP {exc.response.status_code}: {detail}"
                 ) from exc
+
             except httpx.HTTPError as exc:
                 raise EvaluationRequestError(
-                    f"Query failed for case '{case_id}': {type(exc).__name__}: {exc}"
+                    f"Query failed for case '{case_id}': "
+                    f"{type(exc).__name__}: {exc}"
                 ) from exc
-            except (json.JSONDecodeError, KeyError, TypeError) as exc:
+
+            except (json.JSONDecodeError, ValidationError) as exc:
                 raise EvaluationRequestError(
-                    f"Invalid query response for case '{case_id}': {type(exc).__name__}: {exc}"
+                    f"Invalid query response for case '{case_id}': "
+                    f"{type(exc).__name__}: {exc}"
                 ) from exc
 
             test_case = LLMTestCase(
                 input=item["input"],
-                actual_output=result["answer"],
+                actual_output=query_result.answer,
                 expected_output=item["expected_output"],
-                retrieval_context=[ctx["content"] for ctx in result["contexts"]],
+                retrieval_context=[ctx.content for ctx in query_result.contexts],
                 context=[item["expected_context"]],
             )
             metric_results = evaluate_metrics(test_case, threshold, judge)
             records.append(
-                {
-                    "case_id": case_id,
-                    "category": item["category"],
-                    "input": item["input"],
-                    "expected_output": item["expected_output"],
-                    "actual_output": result["answer"],
-                    "retrieval_context": [ctx["content"] for ctx in result["contexts"]],
-                    "metrics": metric_results,
-                    "latency_ms": {
-                        "retrieval": result["retrieval_latency_ms"],
-                        "generation": result["generation_latency_ms"],
-                        "total": result["total_latency_ms"],
-                    },
-                    "usage": result["usage"],
-                }
-            )
+    {
+        "case_id": case_id,
+        "category": item["category"],
+        "input": item["input"],
+        "expected_output": item["expected_output"],
+        "actual_output": query_result.answer,
+        "retrieval_context": [
+            ctx.content for ctx in query_result.contexts
+        ],
+        "metrics": metric_results,
+        "latency_ms": {
+            "retrieval": query_result.retrieval_latency_ms,
+            "generation": query_result.generation_latency_ms,
+            "total": query_result.total_latency_ms,
+        },
+        "usage": query_result.usage.model_dump(),
+    }
+)
             logger.info("evaluated case %s", case_id)
 
     means, metric_statuses, metric_thresholds_passed = _metric_summary(records)
@@ -239,12 +255,116 @@ async def run_evaluation(base_url: str, dataset_path: Path, threshold: float) ->
     return report
 
 
+def validate_baseline(
+    current_report: dict[str, Any],
+    baseline: dict[str, Any],
+) -> None:
+    """Validate that a baseline is suitable for regression comparison."""
+
+    if not isinstance(baseline, dict):
+        raise ValueError("Baseline report must be a JSON object.")
+
+    if baseline.get("passed") is not True:
+        raise ValueError(
+            "Baseline evaluation did not pass. "
+            "Create a new passing baseline before comparing regressions."
+        )
+
+    if baseline.get("metric_thresholds_passed") is not True:
+        raise ValueError(
+            "Baseline metric thresholds did not pass. "
+            "A failed baseline cannot be used for regression comparison."
+        )
+
+    baseline_id = baseline.get("run_id")
+
+    if not isinstance(baseline_id, str) or not baseline_id.strip():
+        raise ValueError("Baseline report is missing a valid run_id.")
+
+    current_dataset_hash = current_report.get("dataset", {}).get("sha256")
+    baseline_dataset_hash = baseline.get("dataset", {}).get("sha256")
+
+    if not current_dataset_hash or not baseline_dataset_hash:
+        raise ValueError(
+            "Dataset SHA-256 is missing from the current or baseline report."
+        )
+
+    if current_dataset_hash != baseline_dataset_hash:
+        raise ValueError(
+            "Dataset mismatch: current evaluation and baseline "
+            "must use the same evaluation dataset."
+        )
+
+    # Retrieval mode is intentionally excluded because regression
+    # experiments may deliberately change retrieval behavior.
+    model_keys = (
+        "provider",
+        "base_url",
+        "chat_model",
+        "embedding_model",
+        "evaluation_judge_model",
+    )
+
+    current_config = current_report.get("model_configuration")
+    baseline_config = baseline.get("model_configuration")
+
+    if not isinstance(current_config, dict) or not isinstance(
+        baseline_config, dict
+    ):
+        raise ValueError(
+            "Model configuration is missing from the current or baseline report."
+        )
+
+    for key in model_keys:
+        current_value = current_config.get(key)
+        baseline_value = baseline_config.get(key)
+
+        if not current_value or not baseline_value:
+            raise ValueError(
+                f"Model configuration field '{key}' is missing "
+                "from the current or baseline report."
+            )
+
+        if current_value != baseline_value:
+            raise ValueError(
+                f"Model configuration mismatch for '{key}': "
+                f"current={current_value!r}, baseline={baseline_value!r}."
+            )
+
+    baseline_means = baseline.get("metric_means")
+
+    if not isinstance(baseline_means, dict):
+        raise ValueError("Baseline metric_means must be an object.")
+
+    for name in METRIC_NAMES:
+        score = baseline_means.get(name)
+
+        if (
+            isinstance(score, bool)
+            or not isinstance(score, (int, float))
+            or not math.isfinite(score)
+        ):
+            raise ValueError(
+                f"Baseline metric '{name}' has an invalid or missing score."
+            )
+
+
 def compare_baseline(
     report: dict[str, Any], baseline_path: Path, tolerance: float
 ) -> dict[str, Any]:
     if not baseline_path.exists():
         raise FileNotFoundError(f"Baseline not found: {baseline_path}. Run with --baseline first.")
-    baseline = json.loads(baseline_path.read_text(encoding="utf-8"))
+    try:
+        baseline = json.loads(
+            baseline_path.read_text(encoding="utf-8")
+        )
+    except json.JSONDecodeError as exc:
+        raise ValueError(
+            f"Baseline file contains invalid JSON: {baseline_path}"
+        ) from exc
+
+    validate_baseline(report, baseline)
+
     deltas: dict[str, float | None] = {}
     failures: list[str] = []
     for name in METRIC_NAMES:

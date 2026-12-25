@@ -9,12 +9,42 @@ from deepeval.test_case import LLMTestCase
 import app.evaluate as evaluation
 
 
-def _baseline(path: Path, means: dict[str, float] | None = None) -> Path:
+def _test_model_configuration():
+    return {
+        "provider": "openrouter",
+        "base_url": "https://openrouter.ai/api/v1",
+        "chat_model": "test-chat-model",
+        "embedding_model": "test-embedding-model",
+        "evaluation_judge_model": "test-chat-model",
+        "retrieval_mode": "normal",
+    }
+
+
+def _baseline(
+    path: Path,
+    means: dict[str, float] | None = None,
+    *,
+    passed: bool = True,
+    dataset_hash: str = "test-dataset-hash",
+    model_configuration: dict | None = None,
+) -> Path:
     path.write_text(
         json.dumps(
             {
                 "run_id": "baseline-run",
-                "metric_means": means or {name: 0.8 for name in evaluation.METRIC_NAMES},
+                "passed": passed,
+                "metric_thresholds_passed": passed,
+                "metric_means": means
+                or {
+                    name: 0.8
+                    for name in evaluation.METRIC_NAMES
+                },
+                "dataset": {
+                    "sha256": dataset_hash,
+                },
+                "model_configuration": (
+                    model_configuration or _test_model_configuration()
+                ),
             }
         ),
         encoding="utf-8",
@@ -22,10 +52,22 @@ def _baseline(path: Path, means: dict[str, float] | None = None) -> Path:
     return path
 
 
-def _report(*, metric_thresholds_passed: bool, means: dict[str, float] | None = None):
+def _report(
+    *,
+    metric_thresholds_passed: bool,
+    means: dict[str, float] | None = None,
+):
     return {
         "metric_thresholds_passed": metric_thresholds_passed,
-        "metric_means": means or {name: 0.8 for name in evaluation.METRIC_NAMES},
+        "metric_means": means
+        or {
+            name: 0.8
+            for name in evaluation.METRIC_NAMES
+        },
+        "dataset": {
+            "sha256": "test-dataset-hash",
+        },
+        "model_configuration": _test_model_configuration(),
         "cases": [],
         "regression_comparison": None,
         "regression_passed": None,
@@ -34,7 +76,6 @@ def _report(*, metric_thresholds_passed: bool, means: dict[str, float] | None = 
         "metric_deltas": None,
         "passed": metric_thresholds_passed,
     }
-
 
 def test_dataset_loads_versioned_cases_and_categories():
     cases = evaluation.load_dataset(Path("data/evaluation_cases.jsonl"))
@@ -237,7 +278,14 @@ class _Response:
     def json(self):
         return {
             "answer": "answer",
-            "contexts": [{"content": "context"}],
+            "contexts": [
+                {
+                    "document_id": "7ce0a7bd-930f-4cf3-a879-fc95c8989ec0",
+                    "filename": "test.txt",
+                    "content": "context",
+                    "score": 0.9,
+                }
+            ],
             "retrieval_latency_ms": 1.0,
             "generation_latency_ms": 2.0,
             "total_latency_ms": 3.0,
@@ -248,6 +296,7 @@ class _Response:
                 "embedding_tokens": 1,
                 "estimated_cost_usd": None,
             },
+            "model": "test-model",
         }
 
 
@@ -388,3 +437,143 @@ def test_normal_cli_exit_code_matches_combined_report_status(
         ],
     )
     assert evaluation.main() == expected_exit
+
+def test_rejects_failed_baseline(tmp_path):
+    baseline_file = _baseline(
+        tmp_path / "baseline.json",
+        passed=False,
+    )
+
+    report = _report(metric_thresholds_passed=True)
+
+    baseline = json.loads(
+        baseline_file.read_text(encoding="utf-8")
+    )
+
+    with pytest.raises(ValueError, match="did not pass"):
+        evaluation.validate_baseline(report, baseline)
+
+
+def test_rejects_dataset_mismatch(tmp_path):
+    baseline_file = _baseline(
+        tmp_path / "baseline.json",
+        dataset_hash="old-dataset-hash",
+    )
+
+    report = _report(metric_thresholds_passed=True)
+
+    baseline = json.loads(
+        baseline_file.read_text(encoding="utf-8")
+    )
+
+    with pytest.raises(ValueError, match="Dataset mismatch"):
+        evaluation.validate_baseline(report, baseline)
+
+
+def test_rejects_model_configuration_mismatch(tmp_path):
+    config = _test_model_configuration()
+    config["chat_model"] = "different-chat-model"
+
+    baseline_file = _baseline(
+        tmp_path / "baseline.json",
+        model_configuration=config,
+    )
+
+    report = _report(metric_thresholds_passed=True)
+
+    baseline = json.loads(
+        baseline_file.read_text(encoding="utf-8")
+    )
+
+    with pytest.raises(ValueError, match="chat_model"):
+        evaluation.validate_baseline(report, baseline)
+
+
+def test_allows_retrieval_mode_change_between_runs(tmp_path):
+    baseline_config = _test_model_configuration()
+    baseline_config["retrieval_mode"] = "normal"
+
+    current_config = _test_model_configuration()
+    current_config["retrieval_mode"] = "degraded"
+
+    _baseline(
+        tmp_path / "baseline.json",
+        model_configuration=baseline_config,
+    )
+
+    report = _report(metric_thresholds_passed=True)
+    report["model_configuration"] = current_config
+
+    baseline = json.loads(
+        (tmp_path / "baseline.json").read_text(encoding="utf-8")
+    )
+
+    evaluation.validate_baseline(report, baseline)
+
+
+def test_rejects_missing_baseline_metric_score(tmp_path):
+    means = {
+        name: 0.8
+        for name in evaluation.METRIC_NAMES
+    }
+    means["faithfulness"] = None
+
+    baseline_file = _baseline(
+        tmp_path / "baseline.json",
+        means=means,
+    )
+
+    report = _report(metric_thresholds_passed=True)
+
+    baseline = json.loads(
+        baseline_file.read_text(encoding="utf-8")
+    )
+
+    with pytest.raises(ValueError, match="faithfulness"):
+        evaluation.validate_baseline(report, baseline)
+
+
+@pytest.mark.asyncio
+async def test_invalid_api_response_mentions_case_id(tmp_path, monkeypatch):
+    _mock_runner_dependencies(monkeypatch)
+
+    dataset = _write_tiny_dataset(
+        tmp_path / "cases.jsonl",
+        1,
+    )
+
+    class InvalidResponse:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {
+                "answer": "Some answer",
+                # Required fields are deliberately missing.
+            }
+
+    class FakeClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, traceback):
+            pass
+
+        async def post(self, path, json):
+            return InvalidResponse()
+
+    monkeypatch.setattr(
+        evaluation.httpx,
+        "AsyncClient",
+        lambda **kwargs: FakeClient(),
+    )
+
+    with pytest.raises(
+        evaluation.EvaluationRequestError,
+        match="case-0.*ValidationError",
+    ):
+        await evaluation.run_evaluation(
+            "http://service.test",
+            dataset,
+            0.7,
+        )
