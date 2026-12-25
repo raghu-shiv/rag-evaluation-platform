@@ -2,6 +2,7 @@ import io
 import logging
 import time
 from dataclasses import dataclass
+from uuid import UUID
 
 from fastapi import HTTPException
 from openai import AsyncOpenAI
@@ -63,8 +64,14 @@ class OpenRouterProvider:
 
     async def answer(self, question: str, contexts: list[str]) -> tuple[str, dict[str, int]]:
         prompt = (
-            "Answer only from the supplied context. If it does not contain the answer, "
-            "say you do not know.\n\n"
+            "Answer only from the supplied context. If it contains the requested fact, answer "
+            "directly, including a clear yes/no answer when applicable; a negative fact such as "
+            "something being prohibited or not provided is still an answer. If the context "
+            "explicitly says the requested detail is not listed, state that the source does not "
+            "specify it. If the context does not establish an answer and does not explicitly "
+            "describe its absence, say that the supplied context does not provide enough "
+            "information. Do not guess or invent missing facts. Do not mention the source when "
+            "the context contains a direct answer.\n\n"
         )
         prompt += "CONTEXT:\n" + "\n---\n".join(contexts) + f"\n\nQUESTION: {question}"
         response = await self.client.chat.completions.create(
@@ -118,18 +125,7 @@ async def query(session: AsyncSession, question: str, top_k: int | None = None) 
     selected: list[tuple[Chunk, Document, float]] = []
     if settings.retrieval_mode != "degraded":
         vector = (await provider.embed([question]))[0]
-        distance = Chunk.embedding.cosine_distance(vector)
-        rows = (
-            await session.execute(
-                select(Chunk, Document, distance.label("distance"))
-                .join(Document)
-                .order_by(distance)
-                .limit(top_k or settings.default_top_k)
-            )
-        ).all()
-        selected = [
-            (chunk, document, max(0.0, 1.0 - float(dist))) for chunk, document, dist in rows
-        ]
+        selected = await retrieve(session, vector, top_k)
     retrieval_ms = (time.perf_counter() - retrieval_start) * 1000
     generation_start = time.perf_counter()
     answer, usage = await provider.answer(question, [chunk.content for chunk, _, _ in selected])
@@ -143,6 +139,27 @@ async def query(session: AsyncSession, question: str, top_k: int | None = None) 
         (time.perf_counter() - total_start) * 1000,
         usage,
     )
+
+
+async def retrieve(
+    session: AsyncSession,
+    vector: list[float],
+    top_k: int | None = None,
+    document_ids: list[UUID] | None = None,
+) -> list[tuple[Chunk, Document, float]]:
+    """Run the production cosine-distance retrieval query for a supplied vector."""
+    distance = Chunk.embedding.cosine_distance(vector)
+    statement = select(Chunk, Document, distance.label("distance")).join(Document)
+    if document_ids is not None:
+        statement = statement.where(Chunk.document_id.in_(document_ids))
+    rows = (
+        await session.execute(
+            statement.order_by(distance).limit(top_k or settings.default_top_k)
+        )
+    ).all()
+    return [
+        (chunk, document, max(0.0, 1.0 - float(dist))) for chunk, document, dist in rows
+    ]
 
 
 def estimate_cost(

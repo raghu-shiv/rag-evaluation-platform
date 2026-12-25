@@ -20,6 +20,32 @@ def _test_model_configuration():
     }
 
 
+def _test_metric_model_configuration():
+    return {
+        name: {
+            "provider": "openrouter",
+            "base_url": "https://openrouter.ai/api/v1",
+            "model": "test-chat-model",
+            **(
+                {"evaluation_template": evaluation.METRIC_TEMPLATE_VERSIONS[name]}
+                if name in evaluation.METRIC_TEMPLATE_VERSIONS
+                else {}
+            ),
+        }
+        for name in evaluation.METRIC_NAMES
+    }
+
+
+def _test_judge_configuration():
+    return {
+        "provider": "openrouter",
+        "base_url": "https://openrouter.ai/api/v1",
+        "model": "test-chat-model",
+        "configured_for_metrics": list(evaluation.METRIC_NAMES),
+        "actual_provider_routed_model_per_result": None,
+    }
+
+
 def _baseline(
     path: Path,
     means: dict[str, float] | None = None,
@@ -34,17 +60,19 @@ def _baseline(
                 "run_id": "baseline-run",
                 "passed": passed,
                 "metric_thresholds_passed": passed,
-                "metric_means": means
-                or {
-                    name: 0.8
-                    for name in evaluation.METRIC_NAMES
-                },
+                "metric_means": means or {name: 0.8 for name in evaluation.METRIC_NAMES},
                 "dataset": {
                     "sha256": dataset_hash,
                 },
-                "model_configuration": (
-                    model_configuration or _test_model_configuration()
-                ),
+                "model_configuration": (model_configuration or _test_model_configuration()),
+                "evaluation_metadata": {
+                    "policy_version": evaluation.EVALUATION_POLICY_VERSION,
+                    "deepeval_version": "test-deepeval-version",
+                },
+                "metric_thresholds": {name: 0.7 for name in evaluation.METRIC_NAMES},
+                "metric_model_configuration": _test_metric_model_configuration(),
+                "judge_model_configuration": _test_judge_configuration(),
+                "cases": _case_records(means or {name: 0.8 for name in evaluation.METRIC_NAMES}),
             }
         ),
         encoding="utf-8",
@@ -59,16 +87,19 @@ def _report(
 ):
     return {
         "metric_thresholds_passed": metric_thresholds_passed,
-        "metric_means": means
-        or {
-            name: 0.8
-            for name in evaluation.METRIC_NAMES
-        },
+        "metric_means": means or {name: 0.8 for name in evaluation.METRIC_NAMES},
         "dataset": {
             "sha256": "test-dataset-hash",
         },
         "model_configuration": _test_model_configuration(),
-        "cases": [],
+        "evaluation_metadata": {
+            "policy_version": evaluation.EVALUATION_POLICY_VERSION,
+            "deepeval_version": "test-deepeval-version",
+        },
+        "metric_thresholds": {name: 0.7 for name in evaluation.METRIC_NAMES},
+        "metric_model_configuration": _test_metric_model_configuration(),
+        "judge_model_configuration": _test_judge_configuration(),
+        "cases": _case_records(means or {name: 0.8 for name in evaluation.METRIC_NAMES}),
         "regression_comparison": None,
         "regression_passed": None,
         "regression_failures": [],
@@ -77,9 +108,32 @@ def _report(
         "passed": metric_thresholds_passed,
     }
 
+
+def _case_records(means: dict[str, float | None]):
+    metrics = {
+        name: {
+            "status": "not_applicable" if value is None else "completed",
+            "score": value,
+            "passed": None if value is None else value >= 0.7,
+            "reason": "synthetic test result",
+        }
+        for name, value in means.items()
+    }
+    return [{"case_id": "case-1", "metrics": metrics}]
+
+
 def test_dataset_loads_versioned_cases_and_categories():
     cases = evaluation.load_dataset(Path("data/evaluation_cases.jsonl"))
     assert len(cases) >= 25
+    assert (
+        next(case for case in cases if case["id"] == "barrel-volume")["answerability"]
+        == "unanswerable"
+    )
+    assert next(case for case in cases if case["id"] == "seeds")["answerability"] == "answerable"
+    assert (
+        next(case for case in cases if case["id"] == "childcare")["answerability"] == "answerable"
+    )
+    assert next(case for case in cases if case["id"] == "dogs")["required_facts"]
     assert {
         "document_understanding",
         "retrieval_accuracy",
@@ -87,6 +141,163 @@ def test_dataset_loads_versioned_cases_and_categories():
         "context_grounding",
         "unanswerable_question",
     } <= {case["category"] for case in cases}
+
+
+def test_dataset_scope_and_required_facts_match_revised_questions():
+    cases = evaluation.load_dataset(Path("data/evaluation_cases.jsonl"))
+    by_id = {case["id"]: case for case in cases}
+    assert len(by_id) == len(cases)
+
+    expected_inputs = {
+        "plot-hours": "During which hours may plot members visit, and are those hours daily?",
+        "shed-hours": "What are the tool shed's opening hours, and what happens overnight?",
+        "applications": (
+            "When do applications open, and what determines when they stop being accepted?"
+        ),
+        "synthetic-chemical": "Are synthetic pesticides and herbicides allowed?",
+        "compost-dates": "When is finished compost distributed, and how is it allocated?",
+        "parking": "Is there on-site parking, and where can visitors park bicycles?",
+    }
+    for case_id, question in expected_inputs.items():
+        case = by_id[case_id]
+        assert case["input"] == question
+        assert case["answerability"] == "answerable"
+        for fact in case["required_facts"]:
+            alternatives = [fact] if isinstance(fact, str) else fact
+            assert any(
+                evaluation._contains_fact(case["expected_output"], item) for item in alternatives
+            )
+            assert any(
+                evaluation._contains_fact(case["expected_context"], item) for item in alternatives
+            )
+
+    assert by_id["barrel-volume"]["answerability"] == "unanswerable"
+    assert by_id["synthetic-chemical"]["expected_answer_polarity"] == "negative"
+    assert by_id["parking"]["expected_answer_polarity"] == "negative"
+    assert by_id["synthetic-chemical"]["forbidden_claims"]
+    assert by_id["parking"]["forbidden_claims"]
+
+
+def test_execution_plan_counts_applicable_metrics_for_current_dataset():
+    plan = evaluation.evaluation_execution_plan(
+        evaluation.load_dataset(Path("data/evaluation_cases.jsonl"))
+    )
+    assert plan["case_count"] == 30
+    assert plan["answerable_case_count"] == 29
+    assert plan["unanswerable_case_count"] == 1
+    assert plan["total_expected_metric_measure_calls"] == 181
+    assert plan["applicable_metric_executions"]["source_absence_communication"] == 1
+    assert len(plan["skipped_metrics_by_case"]["source_absence_communication"]) == 29
+    assert "not a count of provider requests" in plan["note"]
+
+
+def test_offline_judge_calibration_fixture_covers_required_outcomes():
+    fixture = Path(__file__).parent / "fixtures" / "judge_calibration_cases.jsonl"
+    cases = [json.loads(line) for line in fixture.read_text(encoding="utf-8").splitlines()]
+    assert {
+        "correct_negative",
+        "correct_affirmative",
+        "correct_abstention",
+        "incorrect_abstention",
+        "incorrect",
+        "partially_correct",
+        "unsupported",
+        "correct",
+    } <= {case["expected_outcome"] for case in cases}
+    assert all(
+        case["input"] and case["expected_output"] and case["actual_output"] for case in cases
+    )
+
+
+def test_offline_policy_scenarios_do_not_claim_live_judge_calibration():
+    fixture = Path(__file__).parent / "fixtures" / "judge_calibration_cases.jsonl"
+    cases = [json.loads(line) for line in fixture.read_text(encoding="utf-8").splitlines()]
+    for case in cases:
+        outcome = case["expected_outcome"]
+        if outcome == "supplementary-answer":
+            score = 0.9
+            correctness_passed = True
+            correctness_reason = (
+                "The answer is correct; it includes irrelevant supplementary information."
+            )
+        elif outcome == "partially_correct":
+            score = 0.9
+            correctness_passed = True
+            correctness_reason = "The answer is partially correct but omits a material detail."
+        elif outcome in {"incorrect", "incorrect_abstention"}:
+            score = 0.0
+            correctness_passed = False
+            correctness_reason = "The answer is factually incorrect."
+        else:
+            score = 0.9
+            correctness_passed = True
+            correctness_reason = "The answer is materially correct and complete."
+        metric_results = {
+            "answer_correctness": {
+                "status": "completed",
+                "score": score,
+                "passed": correctness_passed,
+                "reason": correctness_reason,
+            },
+            "faithfulness": {
+                "status": "completed",
+                "score": 0.1 if outcome == "unsupported" else 0.9,
+                "passed": outcome != "unsupported",
+                "reason": "separate grounding dimension",
+            },
+        }
+        classified = evaluation._classify_answer_correctness(metric_results, 0.7)
+        expected_class = (
+            "partially_correct"
+            if outcome == "partially_correct"
+            else "incorrect"
+            if outcome in {"incorrect", "incorrect_abstention"}
+            else "correct"
+        )
+        assert classified == expected_class
+        if outcome == "incorrect_abstention":
+            abstention_metrics = {
+                "abstention_behavior": {
+                    "status": "completed",
+                    "score": 0.0,
+                    "passed": False,
+                    "reason": "The answerable case was incorrectly abstained on.",
+                },
+                "source_absence_communication": {
+                    "status": "not_applicable",
+                    "score": None,
+                    "passed": None,
+                    "reason": "Source absence is not expected for answerable cases.",
+                },
+            }
+            assert (
+                evaluation._abstention_summary(abstention_metrics, case["answerability"])["passed"]
+                is False
+            )
+        if case["id"] == "supplementary-answer":
+            evidence_case = {
+                "case_id": case["id"],
+                "expected_output": case["expected_output"],
+                "actual_output": case["actual_output"],
+                "expected_answer_polarity": case["expected_polarity"],
+                "expected_context": case["expected_output"],
+                "retrieval_context": [case["expected_output"]],
+                "metrics": {
+                    **metric_results,
+                    "answer_relevancy": {
+                        "status": "completed",
+                        "score": 0.66,
+                        "passed": False,
+                        "reason": (
+                            "The answer contains correct information and irrelevant "
+                            "supplementary information."
+                        ),
+                    },
+                },
+            }
+            findings = evaluation._judge_inconsistencies([evidence_case], threshold=0.7)
+            assert findings and findings[0]["category"] == "legitimate_metric_failure"
+            assert findings[0]["status"] == "resolved_metric_failure"
 
 
 def test_dataset_validation_reports_invalid_json_and_missing_fields(tmp_path):
@@ -99,6 +310,23 @@ def test_dataset_validation_reports_invalid_json_and_missing_fields(tmp_path):
     incomplete.write_text(json.dumps({"id": "only-id"}), encoding="utf-8")
     with pytest.raises(ValueError, match="missing fields"):
         evaluation.load_dataset(incomplete)
+
+    invalid_metadata = tmp_path / "invalid-metadata.jsonl"
+    invalid_metadata.write_text(
+        json.dumps(
+            {
+                "id": "bad-answerability",
+                "input": "question",
+                "expected_output": "answer",
+                "expected_context": "context",
+                "category": "unit",
+                "answerability": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="invalid answerability"):
+        evaluation.load_dataset(invalid_metadata)
 
 
 def test_all_four_deepeval_metrics_use_openrouter_configuration(monkeypatch):
@@ -116,11 +344,14 @@ def test_all_four_deepeval_metrics_use_openrouter_configuration(monkeypatch):
         "AnswerRelevancyMetric",
         "ContextualPrecisionMetric",
         "ContextualRecallMetric",
+        "GEval",
     ):
         monkeypatch.setattr(
             evaluation,
             metric_name,
-            lambda **kwargs: metric_calls.append(kwargs) or object(),
+            lambda _metric_name=metric_name, **kwargs: (
+                metric_calls.append((_metric_name, kwargs)) or object()
+            ),
         )
 
     metrics = evaluation.make_metrics(0.7)
@@ -130,8 +361,45 @@ def test_all_four_deepeval_metrics_use_openrouter_configuration(monkeypatch):
         "api_key": "test-key",
         "base_url": evaluation.settings.openrouter_base_url,
     }
-    assert len(metric_calls) == 4
-    assert all(call["threshold"] == 0.7 for call in metric_calls)
+    assert len(metric_calls) == len(evaluation.METRIC_NAMES)
+    assert all(call[1]["threshold"] == 0.7 for call in metric_calls)
+    answer_relevancy_options = next(
+        options for name, options in metric_calls if name == "AnswerRelevancyMetric"
+    )
+    contextual_precision_options = next(
+        options for name, options in metric_calls if name == "ContextualPrecisionMetric"
+    )
+    assert answer_relevancy_options["evaluation_template"] is evaluation.RAGAnswerRelevancyTemplate
+    assert (
+        contextual_precision_options["evaluation_template"]
+        is evaluation.RAGContextualPrecisionTemplate
+    )
+    geval_options = next(options for name, options in metric_calls if name == "GEval")
+    assert "yes/no polarity" in geval_options["criteria"]
+    assert geval_options["async_mode"] is False
+
+
+def test_answer_relevancy_template_covers_negative_abstention_and_compound_answers():
+    prompt = evaluation.RAGAnswerRelevancyTemplate.generate_verdicts(
+        "Is there on-site parking, and where can visitors park bicycles?",
+        "No on-site parking. Bicycle racks are at the entrance.",
+    )
+    assert "direct negative answer" in prompt
+    assert "multiple parts" in prompt
+    assert "source explicitly says a requested detail is not specified" in prompt
+    assert "Judge relevance,\nnot factual correctness" in prompt
+
+
+def test_contextual_precision_template_accepts_answer_bearing_nodes():
+    prompt = evaluation.RAGContextualPrecisionTemplate.generate_verdicts(
+        "Does the garden provide seeds?",
+        "No, the garden does not provide seeds.",
+        ["The handbook says the garden does not provide childcare, seeds, or lockers."],
+    )
+    assert "node is relevant when it contains material evidence" in prompt
+    assert "exact answer-bearing sentence is relevant" in prompt
+    assert "Negative facts, prohibitions" in prompt
+    assert "one node was retrieved" in prompt
 
 
 class _Metric:
@@ -154,9 +422,47 @@ def test_successful_metric_results_have_completed_status(monkeypatch):
     )
     test_case = LLMTestCase(input="q", actual_output="a", expected_output="a")
     results = evaluation.evaluate_metrics(test_case, 0.7, judge=object())
-    assert all(result["status"] == "completed" for result in results.values())
-    assert all(result["score"] == 0.9 and result["passed"] for result in results.values())
+    assert all(
+        results[name]["status"] == "completed"
+        for name in (*evaluation.CORE_METRIC_NAMES, evaluation.ANSWER_CORRECTNESS_NAME)
+    )
+    assert all(
+        results[name]["score"] == 0.9 and results[name]["passed"]
+        for name in (*evaluation.CORE_METRIC_NAMES, evaluation.ANSWER_CORRECTNESS_NAME)
+    )
+    assert results["abstention_behavior"]["status"] == "completed"
+    assert results["source_absence_communication"]["status"] == "not_applicable"
     assert all("error_type" not in result for result in results.values())
+
+
+def test_unanswerable_case_runs_source_absence_metric(monkeypatch):
+    measured = []
+
+    class ObservedMetric(_Metric):
+        def __init__(self, name):
+            super().__init__()
+            self.name = name
+
+        def measure(self, test_case):
+            measured.append(self.name)
+
+    metric_map = {name: ObservedMetric(name) for name in evaluation.METRIC_NAMES}
+    monkeypatch.setattr(evaluation, "make_metrics", lambda threshold, judge: metric_map)
+    test_case = LLMTestCase(
+        input="volume?",
+        actual_output="The handbook does not say.",
+        expected_output="The handbook does not specify it.",
+        metadata={"answerability": "unanswerable"},
+    )
+    results = evaluation.evaluate_metrics(
+        test_case,
+        0.7,
+        judge=object(),
+        case_metadata={"answerability": "unanswerable"},
+    )
+    assert "abstention_behavior" in measured
+    assert "source_absence_communication" in measured
+    assert results["source_absence_communication"]["status"] == "completed"
 
 
 def test_metric_exception_is_error_null_score_and_other_metrics_continue(monkeypatch):
@@ -172,7 +478,7 @@ def test_metric_exception_is_error_null_score_and_other_metrics_continue(monkeyp
     test_case = LLMTestCase(input="q", actual_output="a", expected_output="a")
     results = evaluation.evaluate_metrics(test_case, 0.7, judge=object())
     calls.extend(results)
-    assert len(calls) == 4
+    assert len(calls) == len(evaluation.METRIC_NAMES)
     assert results["faithfulness"] == {
         "status": "error",
         "score": None,
@@ -192,9 +498,21 @@ def test_metric_summary_does_not_turn_execution_errors_into_zero_scores():
         {
             "metrics": {
                 name: {
-                    "status": "error" if name == "faithfulness" else "completed",
-                    "score": None if name == "faithfulness" else 0.8,
-                    "passed": name != "faithfulness",
+                    "status": (
+                        "error"
+                        if name == "faithfulness"
+                        else "not_applicable"
+                        if name == "source_absence_communication"
+                        else "completed"
+                    ),
+                    "score": (
+                        None
+                        if name == "faithfulness" or name == "source_absence_communication"
+                        else 0.8
+                    ),
+                    "passed": (
+                        None if name == "source_absence_communication" else name != "faithfulness"
+                    ),
                 }
                 for name in evaluation.METRIC_NAMES
             }
@@ -203,8 +521,720 @@ def test_metric_summary_does_not_turn_execution_errors_into_zero_scores():
     means, statuses, passed = evaluation._metric_summary(cases)
     assert means["faithfulness"] is None
     assert means["answer_relevancy"] == 0.8
-    assert statuses["faithfulness"] == {"completed": 0, "errors": 1, "threshold_failures": 0}
+    assert statuses["faithfulness"] == {
+        "completed": 0,
+        "errors": 1,
+        "threshold_failures": 0,
+        "not_applicable": 0,
+    }
+    assert statuses["source_absence_communication"]["not_applicable"] == 1
     assert passed is False
+
+
+@pytest.mark.parametrize(
+    ("score", "passed", "reason", "expected"),
+    [
+        (0.9, True, "Complete and materially correct.", "correct"),
+        (0.9, True, "Partially correct but missing one material detail.", "partially_correct"),
+        (0.0, False, "Factually wrong answer.", "incorrect"),
+        (0.4, False, "Unclear low score explanation.", "needs_adjudication"),
+    ],
+)
+def test_answer_correctness_is_independent_from_faithfulness(score, passed, reason, expected):
+    metrics = {
+        "answer_correctness": {
+            "status": "completed",
+            "score": score,
+            "passed": passed,
+            "reason": reason,
+        },
+        "faithfulness": {
+            "status": "completed",
+            "score": 0.2,
+            "passed": False,
+            "reason": "faithfulness calibration result",
+        },
+    }
+    assert evaluation._classify_answer_correctness(metrics, 0.7) == expected
+    assert evaluation._grounding_status(metrics) == "unsupported"
+
+
+def test_deterministic_answer_validation_checks_polarity_and_explicit_facts():
+    item = {
+        "expected_answer_polarity": "negative",
+        "required_facts": [["dogs are not allowed", "dogs are prohibited"]],
+        "forbidden_claims": ["dogs are allowed"],
+    }
+    good = evaluation._deterministic_answer_validation(
+        item, "No, dogs are not allowed in the growing area."
+    )
+    assert good["status"] == "passed"
+    wrong = evaluation._deterministic_answer_validation(
+        item, "Yes, dogs are allowed in the growing area."
+    )
+    assert wrong["status"] == "failed"
+    assert any("polarity" in failure for failure in wrong["failures"])
+    assert any("forbidden claim" in failure for failure in wrong["failures"])
+    affirmative = evaluation._deterministic_answer_validation(
+        {"expected_answer_polarity": "affirmative"}, "Yes, members may visit daily."
+    )
+    assert affirmative["status"] == "passed"
+
+
+def test_correctness_reason_can_keep_partial_classification_above_threshold():
+    metrics = {
+        "answer_correctness": {
+            "status": "completed",
+            "score": 0.9,
+            "passed": True,
+            "reason": "Partially correct; it omits the second required date.",
+        },
+        "faithfulness": {"status": "completed", "score": 1.0, "passed": True, "reason": "ok"},
+    }
+    assert evaluation._classify_answer_correctness(metrics, 0.7) == "partially_correct"
+
+
+def test_correctness_score_and_contradictory_reason_require_adjudication():
+    metrics = {
+        "answer_correctness": {
+            "status": "completed",
+            "score": 0.9,
+            "passed": True,
+            "reason": "The answer is factually wrong despite the score.",
+        },
+        "faithfulness": {"status": "completed", "score": 1.0, "passed": True, "reason": "ok"},
+    }
+    assert evaluation._classify_answer_correctness(metrics, 0.7) == "needs_adjudication"
+    case = {
+        "case_id": "contradictory-judge",
+        "actual_output": "Yes.",
+        "expected_output": "No.",
+        "expected_answer_polarity": "negative",
+        "expected_context": "No.",
+        "retrieval_context": ["No."],
+        "metrics": metrics,
+    }
+    metrics_before = json.loads(json.dumps(case["metrics"]))
+    findings = evaluation._judge_inconsistencies([case], 0.7)
+    assert findings[0]["category"] == "suspected_inconsistency"
+    assert case["metrics"] == metrics_before
+
+
+def test_abstention_requires_both_nonfabrication_and_source_absence_communication():
+    correct = {
+        "abstention_behavior": {
+            "status": "completed",
+            "score": 0.9,
+            "passed": True,
+            "reason": "No unsupported answer was asserted.",
+        },
+        "source_absence_communication": {
+            "status": "completed",
+            "score": 0.9,
+            "passed": True,
+            "reason": "The answer explains the handbook does not state it.",
+        },
+    }
+    assert evaluation._abstention_summary(correct, "unanswerable")["passed"] is True
+
+    bare_unknown = {
+        **correct,
+        "source_absence_communication": {
+            "status": "completed",
+            "score": 0.0,
+            "passed": False,
+            "reason": "A bare I don't know does not identify source absence.",
+        },
+    }
+    result = evaluation._abstention_summary(bare_unknown, "unanswerable")
+    assert result["expected_response_behavior"] == "abstain"
+    assert result["behavior_check_passed"] is True
+    assert result["communicates_source_absence"] is False
+    assert result["passed"] is False
+
+    incorrect_abstention = {
+        **correct,
+        "abstention_behavior": {
+            "status": "completed",
+            "score": 0.0,
+            "passed": False,
+            "reason": "The response asserted an unsupported specific answer.",
+        },
+    }
+    assert evaluation._abstention_summary(incorrect_abstention, "unanswerable")["passed"] is False
+
+    answerable_but_abstained = {
+        "abstention_behavior": {
+            "status": "completed",
+            "score": 0.0,
+            "passed": False,
+            "reason": "The case has a supported answer but the response abstained.",
+        },
+        "source_absence_communication": {
+            "status": "not_applicable",
+            "score": None,
+            "passed": None,
+            "reason": "Case is answerable.",
+        },
+    }
+    result = evaluation._abstention_summary(answerable_but_abstained, "answerable")
+    assert result["expected_response_behavior"] == "answer"
+    assert result["passed"] is False
+
+
+def test_failed_metric_with_positive_reason_is_reported_for_adjudication():
+    case = {
+        "case_id": "dogs",
+        "expected_output": "No. Dogs are not allowed inside the fenced growing area.",
+        "actual_output": "No, dogs are not allowed inside the fenced growing area.",
+        "expected_answer_polarity": "negative",
+        "expected_context": "Dogs are not allowed inside the fenced growing area.",
+        "retrieval_context": ["Dogs are not allowed inside the fenced growing area."],
+        "metrics": {
+            "answer_relevancy": {
+                "status": "completed",
+                "score": 0.0,
+                "passed": False,
+                "reason": "This is a clear and relevant answer to the question.",
+            },
+            "answer_correctness": {
+                "status": "completed",
+                "score": 1.0,
+                "passed": True,
+                "reason": "Correct.",
+            },
+        },
+    }
+    metrics_before = json.loads(json.dumps(case["metrics"]))
+    findings = evaluation._judge_inconsistencies([case], threshold=0.7)
+    assert len(findings) == 1
+    assert findings[0]["status"] == "requires_adjudication"
+    assert findings[0]["category"] == "suspected_inconsistency"
+    assert not any("polarity" in evidence for evidence in findings[0]["evidence"])
+    assert "clear and relevant" in findings[0]["reason"]
+    assert case["metrics"] == metrics_before
+
+
+def test_matching_negative_polarity_alone_does_not_flag_answer_relevancy_conflict():
+    case = {
+        "case_id": "negative-with-generic-rationale",
+        "actual_output": "No, dogs are not allowed in the growing area.",
+        "expected_output": "Dogs are not allowed in the growing area.",
+        "expected_answer_polarity": "negative",
+        "expected_context": "Dogs are not allowed in the growing area.",
+        "retrieval_context": ["Dogs are not allowed in the growing area."],
+        "metrics": {
+            "answer_relevancy": {
+                "status": "completed",
+                "score": 0.5,
+                "passed": False,
+                "reason": "The answer could use more detail.",
+            },
+            "answer_correctness": {
+                "status": "completed",
+                "score": 1.0,
+                "passed": True,
+                "reason": "Correct.",
+            },
+        },
+    }
+    metrics_before = json.loads(json.dumps(case["metrics"]))
+
+    finding = evaluation._judge_inconsistencies([case], threshold=0.7)[0]
+
+    assert finding["category"] == "insufficient_evidence"
+    assert finding["status"] == "requires_adjudication"
+    assert not any("polarity" in evidence for evidence in finding["evidence"])
+    assert case["metrics"] == metrics_before
+
+
+def test_answer_relevancy_inflected_contradiction_reason_is_flagged():
+    case = {
+        "case_id": "synthetic-chemical",
+        "actual_output": "No, synthetic pesticides and herbicides are prohibited.",
+        "expected_output": "No. Synthetic pesticides and herbicides are prohibited.",
+        "expected_answer_polarity": "negative",
+        "metrics": {
+            "answer_relevancy": {
+                "status": "completed",
+                "score": 0.0,
+                "passed": False,
+                "reason": (
+                    "The score is 0.00 because the output contains irrelevant statements "
+                    "that contradict the question about the allowance of synthetic "
+                    "pesticides and herbicides, making it completely unhelpful."
+                ),
+            }
+        },
+    }
+    metrics_before = json.loads(json.dumps(case["metrics"]))
+
+    finding = evaluation._judge_inconsistencies([case], threshold=0.7)[0]
+
+    assert finding["category"] == "suspected_inconsistency"
+    assert finding["status"] == "requires_adjudication"
+    assert "deterministic answer polarity agrees with dataset metadata" in finding["evidence"]
+    assert case["metrics"] == metrics_before
+
+
+@pytest.mark.parametrize(
+    ("case_id", "actual", "expected", "reason", "expected_category"),
+    [
+        (
+            "synthetic-chemical",
+            "No, synthetic pesticides are prohibited.",
+            "Synthetic pesticides are prohibited.",
+            "The output directly contradicts the question about whether pesticides are allowed.",
+            "suspected_inconsistency",
+        ),
+        (
+            "dogs",
+            "No, dogs are not allowed inside the fenced growing area.",
+            "Dogs are not allowed inside the fenced growing area.",
+            "This is a clear and relevant answer to the question asked.",
+            "suspected_inconsistency",
+        ),
+        (
+            "seeds",
+            "No, the garden does not provide seeds.",
+            "The garden does not provide seeds.",
+            "The statement directly contradicts the question about whether seeds are provided.",
+            "suspected_inconsistency",
+        ),
+        (
+            "childcare",
+            "No, the garden does not provide childcare.",
+            "The garden does not provide childcare.",
+            "The output directly states that childcare is not provided, which is irrelevant.",
+            "insufficient_evidence",
+        ),
+    ],
+)
+def test_negative_answer_relevancy_conflicts_require_adjudication(
+    case_id, actual, expected, reason, expected_category
+):
+    case = {
+        "case_id": case_id,
+        "actual_output": actual,
+        "expected_output": expected,
+        "expected_answer_polarity": "negative",
+        "expected_context": expected,
+        "retrieval_context": [expected],
+        "metrics": {
+            "answer_relevancy": {
+                "status": "completed",
+                "score": 0.0,
+                "passed": False,
+                "reason": reason,
+            },
+            "answer_correctness": {
+                "status": "completed",
+                "score": 0.5 if case_id == "synthetic-chemical" else 1.0,
+                "passed": case_id != "synthetic-chemical",
+                "reason": "Correct answer to the requested negative question.",
+            },
+        },
+    }
+    metrics_before = json.loads(json.dumps(case["metrics"]))
+
+    finding = evaluation._judge_inconsistencies([case], threshold=0.7)[0]
+    assert finding["category"] == expected_category
+    assert finding["status"] == "requires_adjudication"
+    assert case["metrics"] == metrics_before
+
+
+def test_negative_opening_does_not_hide_a_contradictory_claim():
+    case = {
+        "case_id": "negative-opening-contradictory-claim",
+        "actual_output": "No, dogs are allowed inside the growing area.",
+        "expected_output": "No, dogs are not allowed inside the growing area.",
+        "expected_answer_polarity": "negative",
+        "required_facts": [["dogs are not allowed"]],
+        "forbidden_claims": ["dogs are allowed"],
+        "metrics": {
+            "answer_relevancy": {
+                "status": "completed",
+                "score": 0.2,
+                "passed": False,
+                "reason": "The answer is too vague to assess.",
+            },
+            "answer_correctness": {
+                "status": "completed",
+                "score": 0.0,
+                "passed": False,
+                "reason": "Factually incorrect: it says dogs are allowed.",
+            },
+        },
+    }
+    metrics_before = json.loads(json.dumps(case["metrics"]))
+
+    findings = evaluation._judge_inconsistencies([case], threshold=0.7)
+    relevancy_finding = next(item for item in findings if item["metric"] == "answer_relevancy")
+    deterministic = evaluation._deterministic_answer_validation(case, case["actual_output"])
+
+    assert evaluation._answer_polarity(case["actual_output"]) == "negative"
+    assert relevancy_finding["category"] == "insufficient_evidence"
+    assert evaluation._classify_answer_correctness(case["metrics"], 0.7) == "incorrect"
+    assert deterministic["status"] == "failed"
+    assert any("forbidden claim" in failure for failure in deterministic["failures"])
+    assert case["metrics"] == metrics_before
+
+
+def test_parking_relevancy_self_contradiction_is_not_resolved_as_legitimate():
+    case = {
+        "case_id": "parking",
+        "actual_output": "No, there is no on-site parking.",
+        "expected_output": (
+            "No. There is no on-site parking; bicycle racks are available at "
+            "the Cedar Lane entrance."
+        ),
+        "expected_answer_polarity": "negative",
+        "expected_context": "The garden has no on-site parking; bicycle racks are available.",
+        "retrieval_context": [
+            "The garden has no on-site parking; bicycle racks are available at "
+            "the Cedar Lane entrance."
+        ],
+        "metrics": {
+            "answer_relevancy": {
+                "status": "completed",
+                "score": 0.0,
+                "passed": False,
+                "reason": (
+                    "The response directly addresses the question but includes irrelevant "
+                    "information about the lack of on-site parking."
+                ),
+            },
+            "answer_correctness": {
+                "status": "completed",
+                "score": 0.6,
+                "passed": False,
+                "reason": "Correctly states there is no on-site parking.",
+            },
+        },
+    }
+
+    finding = evaluation._judge_inconsistencies([case], threshold=0.7)[0]
+    assert finding["category"] == "suspected_inconsistency"
+    assert finding["status"] == "requires_adjudication"
+    assert "directly addresses the question" in finding["reason"]
+
+
+@pytest.mark.parametrize(
+    ("case_id", "answer", "expected_context"),
+    [
+        (
+            "seeds",
+            "No, the garden does not provide seeds.",
+            "The garden does not provide childcare, seeds, personal gloves, or "
+            "individual storage lockers.",
+        ),
+        (
+            "childcare",
+            "No, the garden does not provide childcare.",
+            "The garden does not provide childcare, seeds, personal gloves, or "
+            "individual storage lockers.",
+        ),
+    ],
+)
+def test_contextual_precision_answer_bearing_context_conflict_is_adjudicated(
+    case_id, answer, expected_context
+):
+    case = {
+        "case_id": case_id,
+        "actual_output": answer,
+        "expected_output": answer,
+        "expected_answer_polarity": "negative",
+        "expected_context": expected_context,
+        "retrieval_context": [expected_context],
+        "metrics": {
+            "contextual_precision": {
+                "status": "completed",
+                "score": 0.0,
+                "passed": False,
+                "reason": "The node is irrelevant although it directly answers the question.",
+            },
+            "answer_correctness": {
+                "status": "completed",
+                "score": 1.0,
+                "passed": True,
+                "reason": "Correct.",
+            },
+        },
+    }
+
+    finding = evaluation._judge_inconsistencies([case], threshold=0.7)[0]
+    assert finding["metric"] == "contextual_precision"
+    assert finding["category"] == "suspected_inconsistency"
+    assert finding["status"] == "requires_adjudication"
+    assert case["metrics"]["contextual_precision"]["passed"] is False
+
+
+def test_ambiguous_failed_metric_remains_pending_adjudication():
+    case = {
+        "case_id": "ambiguous-case",
+        "actual_output": "A short answer.",
+        "expected_output": "A different expected answer.",
+        "expected_answer_polarity": "not_applicable",
+        "expected_context": "Supporting source passage.",
+        "retrieval_context": ["Supporting source passage."],
+        "metrics": {
+            "answer_relevancy": {
+                "status": "completed",
+                "score": 0.4,
+                "passed": False,
+                "reason": "The answer did not provide enough detail.",
+            },
+            "answer_correctness": {
+                "status": "completed",
+                "score": 0.5,
+                "passed": False,
+                "reason": "The answer may be incomplete.",
+            },
+        },
+    }
+
+    finding = evaluation._judge_inconsistencies([case], threshold=0.7)[0]
+    assert finding["category"] == "insufficient_evidence"
+    assert finding["status"] == "requires_adjudication"
+
+
+@pytest.mark.parametrize(
+    ("case_id", "answer", "expected_context"),
+    [
+        (
+            "seeds",
+            "No, the garden does not provide seeds.",
+            "The garden does not provide childcare, seeds, personal gloves, or "
+            "individual storage lockers.",
+        ),
+        (
+            "childcare",
+            "No, the garden does not provide childcare.",
+            "The garden does not provide childcare, seeds, personal gloves, or "
+            "individual storage lockers.",
+        ),
+    ],
+)
+def test_context_precision_conflict_is_reported_when_expected_context_was_retrieved(
+    case_id, answer, expected_context
+):
+    case = {
+        "case_id": case_id,
+        "expected_output": answer,
+        "actual_output": answer,
+        "expected_answer_polarity": "negative",
+        "expected_context": expected_context,
+        "retrieval_context": [expected_context],
+        "metrics": {
+            "contextual_precision": {
+                "status": "completed",
+                "score": 0.0,
+                "passed": False,
+                "reason": "The context is irrelevant although it directly answers the question.",
+            },
+            "answer_correctness": {
+                "status": "completed",
+                "score": 1.0,
+                "passed": True,
+                "reason": "Correct.",
+            },
+        },
+    }
+    metrics_before = json.loads(json.dumps(case["metrics"]))
+    findings = evaluation._judge_inconsistencies([case], threshold=0.7)
+    assert len(findings) == 1
+    assert findings[0]["metric"] == "contextual_precision"
+    assert findings[0]["category"] == "suspected_inconsistency"
+    assert any("overlaps" in evidence for evidence in findings[0]["evidence"])
+    assert case["metrics"] == metrics_before
+
+
+def test_parking_answer_relevancy_self_contradiction_is_not_legitimate():
+    case = {
+        "case_id": "parking",
+        "actual_output": "No, there is no on-site parking.",
+        "expected_output": "No. There is no on-site parking; bicycle racks are available.",
+        "expected_answer_polarity": "negative",
+        "expected_context": "The garden has no on-site parking; bicycle racks are available.",
+        "retrieval_context": [
+            "The garden has no on-site parking; bicycle racks are available at "
+            "the Cedar Lane entrance."
+        ],
+        "metrics": {
+            "answer_relevancy": {
+                "status": "completed",
+                "score": 0.0,
+                "passed": False,
+                "reason": (
+                    "The response directly addresses the question but includes irrelevant "
+                    "information about the lack of on-site parking."
+                ),
+            },
+            "answer_correctness": {
+                "status": "completed",
+                "score": 0.6,
+                "passed": False,
+                "reason": "The response correctly states there is no on-site parking.",
+            },
+        },
+    }
+    metrics_before = json.loads(json.dumps(case["metrics"]))
+
+    finding = evaluation._judge_inconsistencies([case], threshold=0.7)[0]
+    assert finding["category"] == "suspected_inconsistency"
+    assert finding["status"] == "requires_adjudication"
+    assert case["metrics"]["answer_relevancy"]["score"] == 0.0
+    assert case["metrics"]["answer_relevancy"]["passed"] is False
+    assert case["metrics"] == metrics_before
+
+
+def test_ambiguous_failed_metric_stays_pending_adjudication():
+    case = {
+        "case_id": "uncertain-answer",
+        "actual_output": "A short answer.",
+        "expected_output": "A different expected answer.",
+        "expected_answer_polarity": "not_applicable",
+        "expected_context": "A source passage.",
+        "retrieval_context": ["A source passage."],
+        "metrics": {
+            "answer_relevancy": {
+                "status": "completed",
+                "score": 0.4,
+                "passed": False,
+                "reason": "The answer did not provide enough detail.",
+            },
+            "answer_correctness": {
+                "status": "completed",
+                "score": 0.5,
+                "passed": False,
+                "reason": "The answer may be incomplete.",
+            },
+        },
+    }
+
+    finding = evaluation._judge_inconsistencies([case], threshold=0.7)[0]
+    assert finding["category"] == "insufficient_evidence"
+    assert finding["status"] == "requires_adjudication"
+
+
+def test_quality_gate_separates_metric_failure_from_judge_inconsistency():
+    metric_results = {
+        name: {
+            "status": "completed",
+            "score": 0.9,
+            "passed": True,
+            "reason": "ok",
+        }
+        for name in evaluation.METRIC_NAMES
+    }
+    metric_results["answer_relevancy"] = {
+        "status": "completed",
+        "score": 0.0,
+        "passed": False,
+        "reason": "This is a clear and relevant answer.",
+    }
+    record = {
+        "case_id": "dogs",
+        "metric_threshold": 0.7,
+        "answerability": "answerable",
+        "expected_answer_polarity": "negative",
+        "expected_output": "No, dogs are not allowed inside the fenced growing area.",
+        "actual_output": "No, dogs are not allowed inside the fenced growing area.",
+        "expected_context": "Dogs are not allowed inside the fenced growing area.",
+        "retrieval_context": ["Dogs are not allowed inside the fenced growing area."],
+        "metrics": metric_results,
+        "answer_correctness_class": "correct",
+        "abstention_correctness": {
+            "status": "completed",
+            "passed": True,
+            "reason": "Expected answer was provided.",
+        },
+    }
+    gate = evaluation._quality_gate([record], metric_thresholds_passed=False)
+    assert gate["metric_threshold_failures"][0]["metric"] == "answer_relevancy"
+    assert gate["answer_correctness_failures"] == []
+    assert gate["abstention_failures"] == []
+    assert gate["judge_execution_errors"] == []
+    assert gate["judge_inconsistencies_requiring_adjudication"]
+    assert gate["checks"]["judge_consistency_passed"] is False
+    assert gate["passed"] is False
+
+
+def test_legitimate_relevancy_penalty_is_reported_but_not_called_inconsistent():
+    case = {
+        "case_id": "supplementary-answer",
+        "actual_output": "The date is March. It also has irrelevant supplementary information.",
+        "expected_output": "The date is March.",
+        "expected_context": "The date is March.",
+        "expected_answer_polarity": "not_applicable",
+        "retrieval_context": ["The date is March."],
+        "metrics": {
+            "answer_relevancy": {
+                "status": "completed",
+                "score": 0.6,
+                "passed": False,
+                "reason": "Correct information plus irrelevant supplementary information.",
+            },
+            "answer_correctness": {
+                "status": "completed",
+                "score": 1,
+                "passed": True,
+                "reason": "ok",
+            },
+        },
+    }
+    metrics_before = json.loads(json.dumps(case["metrics"]))
+    finding = evaluation._judge_inconsistencies([case], 0.7)[0]
+    assert finding["category"] == "legitimate_metric_failure"
+    assert finding["status"] == "resolved_metric_failure"
+    assert case["metrics"] == metrics_before
+
+
+def test_quality_gate_separates_metric_execution_errors():
+    metric_results = {
+        name: {
+            "status": "completed",
+            "score": 0.9,
+            "passed": True,
+            "reason": "ok",
+        }
+        for name in evaluation.METRIC_NAMES
+    }
+    metric_results["faithfulness"] = {
+        "status": "error",
+        "score": None,
+        "passed": False,
+        "reason": "judge unavailable",
+        "error_type": "TimeoutError",
+    }
+    record = {
+        "case_id": "api-timeout",
+        "metric_threshold": 0.7,
+        "answerability": "answerable",
+        "expected_answer_polarity": "not_applicable",
+        "expected_output": "Expected answer",
+        "actual_output": "Actual answer",
+        "expected_context": "Expected context",
+        "retrieval_context": ["Expected context"],
+        "metrics": metric_results,
+        "answer_correctness_class": "correct",
+        "abstention_correctness": {
+            "status": "completed",
+            "passed": True,
+            "reason": "Response answered.",
+        },
+    }
+    gate = evaluation._quality_gate([record], metric_thresholds_passed=False)
+    assert gate["judge_execution_errors"] == [
+        {
+            "case_id": "api-timeout",
+            "metric": "faithfulness",
+            "error_type": "TimeoutError",
+            "reason": "judge unavailable",
+        }
+    ]
+    assert gate["checks"]["judge_execution_errors_passed"] is False
+    assert gate["passed"] is False
 
 
 @pytest.mark.parametrize(
@@ -232,6 +1262,81 @@ def test_overall_status_combines_metric_and_regression_results(
     assert report["regression_passed"] is expected_regression
     assert report["passed"] is expected_pass
     assert report["passed"] == (report["metric_thresholds_passed"] and report["regression_passed"])
+
+
+def test_case_regression_cannot_be_hidden_by_equal_aggregate_mean(tmp_path):
+    baseline = _baseline(tmp_path / "baseline.json")
+    data = json.loads(baseline.read_text(encoding="utf-8"))
+    case_a = _case_records({name: 0.85 for name in evaluation.METRIC_NAMES})[0]
+    case_b = _case_records({name: 0.85 for name in evaluation.METRIC_NAMES})[0]
+    case_a["case_id"] = "case-a"
+    case_b["case_id"] = "case-b"
+    data["cases"] = [case_a, case_b]
+    baseline.write_text(json.dumps(data), encoding="utf-8")
+
+    report = _report(metric_thresholds_passed=True)
+    current_a = _case_records({name: 0.7 for name in evaluation.METRIC_NAMES})[0]
+    current_b = _case_records({name: 1.0 for name in evaluation.METRIC_NAMES})[0]
+    current_a["case_id"] = "case-a"
+    current_b["case_id"] = "case-b"
+    report["cases"] = [current_a, current_b]
+    report["metric_means"] = {name: 0.85 for name in evaluation.METRIC_NAMES}
+    evaluation.compare_baseline(report, baseline, tolerance=0.05)
+
+    assert all(
+        delta == pytest.approx(0.05) for delta in report["metric_deltas"].values()
+    )
+    case_findings = report["regression_comparison"]["case_level"]["failures"]
+    assert any("case-a:faithfulness regressed" in failure for failure in case_findings)
+    assert report["regression_passed"] is False
+
+
+def test_case_regression_reports_missing_and_new_ids():
+    current = _case_records({name: 0.9 for name in evaluation.METRIC_NAMES})
+    current[0]["case_id"] = "case-1"
+    new_case = _case_records({name: 0.9 for name in evaluation.METRIC_NAMES})[0]
+    new_case["case_id"] = "case-new"
+    current.append(new_case)
+    comparison = evaluation._case_regression_comparison(
+        current,
+        [
+            {
+                "case_id": "case-1",
+                "metrics": _case_records(
+                    {name: 0.9 for name in evaluation.METRIC_NAMES}
+                )[0]["metrics"],
+            },
+            {
+                "case_id": "case-removed",
+                "metrics": _case_records(
+                    {name: 0.9 for name in evaluation.METRIC_NAMES}
+                )[0]["metrics"],
+            },
+        ],
+        tolerance=0.05,
+    )
+    assert comparison["missing_case_ids"] == ["case-removed"]
+    assert comparison["new_case_ids"] == ["case-new"]
+    assert comparison["passed"] is False
+
+
+def test_case_regression_marks_newly_failing_metric():
+    previous = _case_records({name: 0.9 for name in evaluation.METRIC_NAMES})
+    current = _case_records({name: 0.9 for name in evaluation.METRIC_NAMES})
+    current[0]["metrics"]["contextual_recall"] = {
+        "status": "completed",
+        "score": 0.6,
+        "passed": False,
+        "reason": "below threshold",
+    }
+    comparison = evaluation._case_regression_comparison(current, previous, tolerance=0.05)
+    row = next(
+        item
+        for item in comparison["comparisons"]
+        if item["metric"] == "contextual_recall"
+    )
+    assert row["newly_failing"] is True
+    assert any("case-1:contextual_recall newly failed" in fail for fail in comparison["failures"])
 
 
 def test_baseline_report_has_null_regression_and_metric_based_pass():
@@ -340,6 +1445,26 @@ async def test_evaluation_reuses_one_httpx_client_sequentially(tmp_path, monkeyp
     assert instances[0].case_ids == ["question 0", "question 1", "question 2"]
     assert instances[0].closed is True
     assert report["dataset"]["case_count"] == 3
+    assert report["cases"][0]["expected_context"] == "context"
+    assert report["cases"][0]["actual_retrieval_context"][0]["content"] == "context"
+    assert report["cases"][0]["answer_correctness_class"] == "correct"
+    assert report["cases"][0]["abstention_correctness"]["status"] == "completed"
+    assert report["judge_model_configuration"]["model"] == evaluation.settings.openrouter_chat_model
+    assert (
+        report["evaluation_metadata"]["metric_template_versions"]
+        == evaluation.METRIC_TEMPLATE_VERSIONS
+    )
+    assert (
+        report["metric_model_configuration"]["answer_relevancy"]["evaluation_template"]
+        == evaluation.METRIC_TEMPLATE_VERSIONS["answer_relevancy"]
+    )
+    assert report["evaluation_metadata"]["judge_token_usage"] is None
+    assert report["evaluation_metadata"]["judge_estimated_cost_usd"] is None
+    assert (
+        report["evaluation_metadata"]["execution_plan"]["total_expected_metric_measure_calls"]
+        == 18
+    )
+    json.dumps(report)
 
 
 @pytest.mark.asyncio
@@ -393,7 +1518,7 @@ def test_cli_exit_code_matches_baseline_report_status(
     async def fake_run(*args):
         return _report(metric_thresholds_passed=metric_pass)
 
-    baseline = _baseline(tmp_path / "baseline.json")
+    baseline = tmp_path / "baseline.json"
     monkeypatch.setattr(evaluation, "run_evaluation", fake_run)
     monkeypatch.setattr(
         sys,
@@ -408,6 +1533,250 @@ def test_cli_exit_code_matches_baseline_report_status(
         ],
     )
     assert evaluation.main() == expected_exit
+    assert baseline.exists() is metric_pass
+
+
+def test_cli_prints_finding_evidence_and_quality_failure_exits_one(
+    tmp_path, monkeypatch, capsys
+):
+    async def fake_run(*args):
+        report = _report(metric_thresholds_passed=False)
+        report["quality_gate"] = {
+            "judge_inconsistencies_requiring_adjudication": [
+                {
+                    "case_id": "dogs",
+                    "metric": "answer_relevancy",
+                    "category": "suspected_inconsistency",
+                    "status": "requires_adjudication",
+                    "evidence": ["polarity matched", "judge rationale says relevant"],
+                }
+            ]
+        }
+        return report
+
+    baseline = tmp_path / "baseline.json"
+    output = tmp_path / "report.json"
+    monkeypatch.setattr(evaluation, "run_evaluation", fake_run)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "evaluate",
+            "--baseline",
+            "--baseline-file",
+            str(baseline),
+            "--output",
+            str(output),
+        ],
+    )
+
+    assert evaluation.main() == 1
+    assert "polarity matched; judge rationale says relevant" in capsys.readouterr().err
+    assert output.exists()
+    assert not baseline.exists()
+
+
+def test_cli_refuses_to_overwrite_existing_baseline_before_evaluation(tmp_path, monkeypatch):
+    calls = []
+
+    async def fake_run(*args):
+        calls.append(args)
+        return _report(metric_thresholds_passed=True)
+
+    baseline = tmp_path / "baseline.json"
+    original = '{"existing": true}'
+    baseline.write_text(original, encoding="utf-8")
+    monkeypatch.setattr(evaluation, "run_evaluation", fake_run)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["evaluate", "--baseline", "--baseline-file", str(baseline)],
+    )
+
+    assert evaluation.main() == 2
+    assert calls == []
+    assert baseline.read_text(encoding="utf-8") == original
+
+
+@pytest.mark.parametrize("baseline_mode", [False, True])
+def test_cli_rejects_identical_output_and_baseline_paths_before_evaluation(
+    tmp_path, monkeypatch, baseline_mode
+):
+    calls = []
+
+    async def fake_run(*args):
+        calls.append(args)
+        return _report(metric_thresholds_passed=True)
+
+    shared_path = tmp_path / "baseline.json"
+    original = '{"existing": true}'
+    shared_path.write_text(original, encoding="utf-8")
+    argv = ["evaluate", "--baseline-file", str(shared_path), "--output", str(shared_path)]
+    if baseline_mode:
+        argv.append("--baseline")
+    monkeypatch.setattr(evaluation, "run_evaluation", fake_run)
+    monkeypatch.setattr(sys, "argv", argv)
+
+    assert evaluation.main() == 2
+    assert calls == []
+    assert shared_path.read_text(encoding="utf-8") == original
+
+
+def test_output_baseline_collision_resolves_relative_and_absolute_paths(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(ValueError, match="must resolve to different paths"):
+        evaluation._validate_distinct_output_and_baseline_paths(
+            Path("reports/../reports/run.json"),
+            (tmp_path / "reports" / "run.json").absolute(),
+        )
+
+
+@pytest.mark.skipif(
+    evaluation.os.name != "nt", reason="Windows path comparison is case-insensitive"
+)
+def test_output_baseline_collision_ignores_windows_case(tmp_path):
+    with pytest.raises(ValueError, match="must resolve to different paths"):
+        evaluation._validate_distinct_output_and_baseline_paths(
+            tmp_path / "Reports" / "run.json", tmp_path / "reports" / "RUN.JSON"
+        )
+
+
+def test_distinct_output_and_baseline_paths_are_valid(tmp_path):
+    output = tmp_path / "run.json"
+    baseline = tmp_path / "baseline.json"
+    output.write_text("report", encoding="utf-8")
+    baseline.write_text("baseline", encoding="utf-8")
+    evaluation._validate_distinct_output_and_baseline_paths(output, baseline)
+
+
+def test_output_baseline_hard_link_alias_is_rejected_before_evaluation_or_write(
+    tmp_path, monkeypatch
+):
+    baseline = tmp_path / "baseline.json"
+    output = tmp_path / "run.json"
+    original = '{"protected": true}'
+    baseline.write_text(original, encoding="utf-8")
+    try:
+        evaluation.os.link(baseline, output)
+    except OSError as exc:
+        pytest.skip(f"hard links are not supported in this environment: {exc}")
+
+    calls = []
+
+    async def fake_run(*args):
+        calls.append(args)
+        return _report(metric_thresholds_passed=True)
+
+    monkeypatch.setattr(evaluation, "run_evaluation", fake_run)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["evaluate", "--baseline-file", str(baseline), "--output", str(output)],
+    )
+
+    assert evaluation.main() == 2
+    assert calls == []
+    assert baseline.read_text(encoding="utf-8") == original
+    assert output.read_text(encoding="utf-8") == original
+
+
+def test_mocked_samefile_alias_is_rejected_before_evaluation_or_write(tmp_path, monkeypatch):
+    baseline = tmp_path / "baseline.json"
+    output = tmp_path / "run.json"
+    baseline_content = '{"baseline": true}'
+    output_content = '{"report": true}'
+    baseline.write_text(baseline_content, encoding="utf-8")
+    output.write_text(output_content, encoding="utf-8")
+    samefile_calls = []
+    evaluation_calls = []
+
+    def samefile_mock(first, second):
+        samefile_calls.append((first, second))
+        return True
+
+    async def fake_run(*args):
+        evaluation_calls.append(args)
+        return _report(metric_thresholds_passed=True)
+
+    monkeypatch.setattr(evaluation.os.path, "samefile", samefile_mock)
+    monkeypatch.setattr(evaluation, "run_evaluation", fake_run)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["evaluate", "--baseline-file", str(baseline), "--output", str(output)],
+    )
+
+    assert evaluation.main() == 2
+    assert samefile_calls == [(output, baseline)]
+    assert evaluation_calls == []
+    assert baseline.read_text(encoding="utf-8") == baseline_content
+    assert output.read_text(encoding="utf-8") == output_content
+
+
+def test_output_baseline_symlink_alias_is_rejected(tmp_path):
+    baseline = tmp_path / "baseline.json"
+    output = tmp_path / "run.json"
+    baseline.write_text("baseline", encoding="utf-8")
+    try:
+        output.symlink_to(baseline)
+    except OSError as exc:
+        pytest.skip(f"symlink creation is not supported in this environment: {exc}")
+
+    with pytest.raises(ValueError, match="must resolve to different paths"):
+        evaluation._validate_distinct_output_and_baseline_paths(output, baseline)
+
+
+def test_output_baseline_identity_check_errors_are_rejected(tmp_path, monkeypatch):
+    output = tmp_path / "run.json"
+    baseline = tmp_path / "baseline.json"
+    output.write_text("report", encoding="utf-8")
+    baseline.write_text("baseline", encoding="utf-8")
+
+    def fail_samefile(*args):
+        raise OSError("filesystem identity unavailable")
+
+    monkeypatch.setattr(evaluation.os.path, "samefile", fail_samefile)
+    with pytest.raises(ValueError, match="Could not verify.*distinct files"):
+        evaluation._validate_distinct_output_and_baseline_paths(output, baseline)
+
+
+@pytest.mark.parametrize("baseline_kind", ["missing", "malformed", "incompatible"])
+def test_normal_cli_preserves_completed_report_when_baseline_comparison_fails(
+    tmp_path, monkeypatch, baseline_kind
+):
+    async def fake_run(*args):
+        report = _report(metric_thresholds_passed=True)
+        report["run_id"] = "completed-run"
+        return report
+
+    baseline = tmp_path / "baseline.json"
+    original_baseline = None
+    if baseline_kind == "malformed":
+        original_baseline = "{malformed"
+        baseline.write_text(original_baseline, encoding="utf-8")
+    elif baseline_kind == "incompatible":
+        _baseline(baseline)
+        parsed = json.loads(baseline.read_text(encoding="utf-8"))
+        parsed["evaluation_metadata"]["policy_version"] = "incompatible"
+        original_baseline = json.dumps(parsed, indent=2)
+        baseline.write_text(original_baseline, encoding="utf-8")
+
+    output = tmp_path / "run.json"
+    monkeypatch.setattr(evaluation, "run_evaluation", fake_run)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["evaluate", "--baseline-file", str(baseline), "--output", str(output)],
+    )
+
+    assert evaluation.main() == 2
+    saved_report = json.loads(output.read_text(encoding="utf-8"))
+    assert saved_report["run_id"] == "completed-run"
+    assert saved_report["regression_comparison"] is None
+    if baseline_kind == "missing":
+        assert not baseline.exists()
+    else:
+        assert baseline.read_text(encoding="utf-8") == original_baseline
 
 
 @pytest.mark.parametrize(("current_mean", "expected_exit"), [(0.8, 0), (0.7, 1)])
@@ -438,6 +1807,7 @@ def test_normal_cli_exit_code_matches_combined_report_status(
     )
     assert evaluation.main() == expected_exit
 
+
 def test_rejects_failed_baseline(tmp_path):
     baseline_file = _baseline(
         tmp_path / "baseline.json",
@@ -446,9 +1816,7 @@ def test_rejects_failed_baseline(tmp_path):
 
     report = _report(metric_thresholds_passed=True)
 
-    baseline = json.loads(
-        baseline_file.read_text(encoding="utf-8")
-    )
+    baseline = json.loads(baseline_file.read_text(encoding="utf-8"))
 
     with pytest.raises(ValueError, match="did not pass"):
         evaluation.validate_baseline(report, baseline)
@@ -462,9 +1830,7 @@ def test_rejects_dataset_mismatch(tmp_path):
 
     report = _report(metric_thresholds_passed=True)
 
-    baseline = json.loads(
-        baseline_file.read_text(encoding="utf-8")
-    )
+    baseline = json.loads(baseline_file.read_text(encoding="utf-8"))
 
     with pytest.raises(ValueError, match="Dataset mismatch"):
         evaluation.validate_baseline(report, baseline)
@@ -481,9 +1847,7 @@ def test_rejects_model_configuration_mismatch(tmp_path):
 
     report = _report(metric_thresholds_passed=True)
 
-    baseline = json.loads(
-        baseline_file.read_text(encoding="utf-8")
-    )
+    baseline = json.loads(baseline_file.read_text(encoding="utf-8"))
 
     with pytest.raises(ValueError, match="chat_model"):
         evaluation.validate_baseline(report, baseline)
@@ -504,18 +1868,13 @@ def test_allows_retrieval_mode_change_between_runs(tmp_path):
     report = _report(metric_thresholds_passed=True)
     report["model_configuration"] = current_config
 
-    baseline = json.loads(
-        (tmp_path / "baseline.json").read_text(encoding="utf-8")
-    )
+    baseline = json.loads((tmp_path / "baseline.json").read_text(encoding="utf-8"))
 
     evaluation.validate_baseline(report, baseline)
 
 
 def test_rejects_missing_baseline_metric_score(tmp_path):
-    means = {
-        name: 0.8
-        for name in evaluation.METRIC_NAMES
-    }
+    means = {name: 0.8 for name in evaluation.METRIC_NAMES}
     means["faithfulness"] = None
 
     baseline_file = _baseline(
@@ -525,12 +1884,99 @@ def test_rejects_missing_baseline_metric_score(tmp_path):
 
     report = _report(metric_thresholds_passed=True)
 
-    baseline = json.loads(
-        baseline_file.read_text(encoding="utf-8")
-    )
+    baseline = json.loads(baseline_file.read_text(encoding="utf-8"))
 
     with pytest.raises(ValueError, match="faithfulness"):
         evaluation.validate_baseline(report, baseline)
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "message"),
+    [
+        (
+            "evaluation_metadata",
+            {"policy_version": "old", "deepeval_version": "test-deepeval-version"},
+            "policy version",
+        ),
+        (
+            "metric_thresholds",
+            {name: 0.8 for name in evaluation.METRIC_NAMES},
+            "threshold mismatch",
+        ),
+        (
+            "metric_model_configuration",
+            {**_test_metric_model_configuration(), "faithfulness": {"model": "different"}},
+            "metric_model_configuration mismatch",
+        ),
+    ],
+)
+def test_rejects_incompatible_policy_thresholds_and_metric_configuration(
+    tmp_path, field, value, message
+):
+    baseline_file = _baseline(tmp_path / "baseline.json")
+    baseline = json.loads(baseline_file.read_text(encoding="utf-8"))
+    baseline[field] = value
+    with pytest.raises(ValueError, match=message):
+        evaluation.validate_baseline(_report(metric_thresholds_passed=True), baseline)
+
+
+def test_rejects_incompatible_deepeval_version(tmp_path):
+    baseline_file = _baseline(tmp_path / "baseline.json")
+    baseline = json.loads(baseline_file.read_text(encoding="utf-8"))
+    baseline["evaluation_metadata"]["deepeval_version"] = "different-version"
+    with pytest.raises(ValueError, match="DeepEval version mismatch"):
+        evaluation.validate_baseline(_report(metric_thresholds_passed=True), baseline)
+
+
+def test_rejects_baseline_with_old_metric_template_configuration(tmp_path):
+    baseline_file = _baseline(tmp_path / "baseline.json")
+    baseline = json.loads(baseline_file.read_text(encoding="utf-8"))
+    baseline["metric_model_configuration"]["answer_relevancy"][
+        "evaluation_template"
+    ] = "previous-template"
+
+    with pytest.raises(ValueError, match="metric_model_configuration mismatch"):
+        evaluation.validate_baseline(_report(metric_thresholds_passed=True), baseline)
+
+
+@pytest.mark.parametrize(("value", "expected"), [("0", 0.0), ("0.05", 0.05)])
+def test_tolerance_parser_accepts_finite_nonnegative_values(value, expected):
+    assert evaluation._parse_tolerance(value) == expected
+
+
+@pytest.mark.parametrize("value", ["-0.01", "nan", "inf", "-inf"])
+def test_tolerance_parser_rejects_negative_and_nonfinite_values(value):
+    with pytest.raises(evaluation.argparse.ArgumentTypeError, match="finite number >= 0"):
+        evaluation._parse_tolerance(value)
+
+
+def test_invalid_tolerance_stops_cli_before_run_or_file_writes(tmp_path, monkeypatch, capsys):
+    def unexpected_run(*args):
+        raise AssertionError("evaluation must not start for invalid tolerance")
+
+    baseline = tmp_path / "baseline.json"
+    output = tmp_path / "report.json"
+    monkeypatch.setattr(evaluation, "run_evaluation", unexpected_run)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "evaluate",
+            "--baseline",
+            "--baseline-file",
+            str(baseline),
+            "--output",
+            str(output),
+            "--tolerance",
+            "nan",
+        ],
+    )
+    with pytest.raises(SystemExit) as error:
+        evaluation.main()
+    assert error.value.code == 2
+    assert "tolerance must be a finite number >= 0" in capsys.readouterr().err
+    assert not baseline.exists()
+    assert not output.exists()
 
 
 @pytest.mark.asyncio

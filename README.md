@@ -1,6 +1,6 @@
 # RAG Evaluation Platform
 
-A locally runnable retrieval augmented generation service with PostgreSQL 16, pgvector, asynchronous FastAPI/SQLAlchemy, OpenRouter embeddings and generation, and DeepEval quality and regression reports. Evaluation calls the live HTTP API. Ordinary tests mock external model calls and do not need an API key.
+A locally runnable retrieval augmented generation service with PostgreSQL 16, pgvector, asynchronous FastAPI/SQLAlchemy, OpenRouter embeddings and generation, and DeepEval quality and regression reports. Evaluation calls the live HTTP API and uses the configured DeepEval judge. Ordinary tests mock external model calls and do not need an API key.
 
 ## Architecture
 
@@ -19,7 +19,8 @@ question -> embedding -> cosine top-k retrieval ------------+
 ```text
 app/                 API, settings, database models, RAG and evaluation runner
 alembic/             PostgreSQL schema migration
-data/                knowledge base and 30 versioned evaluation cases
+data/                knowledge base and 30 versioned evaluation cases with answerability metadata
+tests/fixtures/      deterministic multi-document retrieval and judge-policy examples
 tests/               unit, API, evaluation, and optional PostgreSQL checks
 reports/             generated local JSON reports (git ignored)
 Dockerfile           Python 3.12 app image
@@ -90,33 +91,53 @@ List or delete documents with `GET /documents` and `DELETE /documents/{id}`. Int
 
 ## Evaluation and regression
 
-The 30 cases in `data/evaluation_cases.jsonl` include input, expected answer, expected retrieval context, and category. The runner calls the running API and makes real DeepEval judge calls through OpenRouter using the configured chat model; provider calls may incur charges. OpenRouter's OpenAI-compatible base URL supports the SDK clients used here for chat and embeddings. Check the [OpenRouter embeddings docs](https://openrouter.ai/docs/api_reference/embeddings) for available embedding models and the [quickstart](https://openrouter.ai/docs/quickstart) for API setup.
+The 30 cases in `data/evaluation_cases.jsonl` include input, expected answer, expected retrieval context, category, answerability, and expected answer polarity where applicable. The runner calls the running API and makes DeepEval judge calls through OpenRouter; those calls may incur charges. OpenRouter's OpenAI-compatible base URL supports the SDK clients used here for chat and embeddings. Check the [OpenRouter embeddings docs](https://openrouter.ai/docs/api_reference/embeddings) for available embedding models and the [quickstart](https://openrouter.ai/docs/quickstart) for API setup.
 
 ```powershell
-# Record a baseline report; its passed value reflects metric thresholds only
-uv run python -m app.evaluate --baseline
+# Record a new baseline at a path that does not already exist
+uv run python -m app.evaluate --baseline --baseline-file reports/baseline-quality-v5.json
 # Or in Docker, where uv is available in the app image:
-docker compose exec app uv run --no-sync python -m app.evaluate --baseline
+docker compose exec app uv run --no-sync python -m app.evaluate --baseline --baseline-file reports/baseline-quality-v5.json
 
-# Evaluate current behavior, apply metric threshold and compare to baseline
-docker compose exec app uv run --no-sync python -m app.evaluate --tolerance 0.05
+# Evaluate current behavior and compare against that baseline
+docker compose exec app uv run --no-sync python -m app.evaluate --baseline-file reports/baseline-quality-v5.json --tolerance 0.05
 ```
 
-Each JSON report has a run ID, creation time, dataset path/SHA-256/case count, model settings, retrieval mode, thresholds, case-level metric results, latency means/p95, token totals, optional estimated cost, baseline ID, metric deltas, and regression failures. `metric_thresholds_passed` reports the metric gate, `regression_passed` reports the baseline comparison (`null` for a baseline run), and `passed` is the overall result. A normal run passes only when both applicable checks pass; the CLI exits 0 for pass, 1 for a quality/regression failure, and 2 when the runner itself cannot complete.
+The runner keeps Faithfulness, Answer Relevancy, Contextual Precision, and Contextual Recall, and adds G-Eval answer correctness plus two abstention checks. The Answer Relevancy and Contextual Precision metrics use versioned RAG-specific DeepEval templates. Relevance instructions explicitly cover negative answers, compound questions, and source-absence responses; precision instructions judge whether a whole retrieved node contains answer-bearing evidence, even when it also contains unrelated text. Thresholds and raw metric results are unchanged. Correctness and grounding are separate report dimensions: a Faithfulness failure reports `grounding_status: "unsupported"` and independently fails Faithfulness; it does not rewrite the answer-correctness class. `answerability` and expected yes/no polarity are explicit dataset metadata. Optional `required_facts` and `forbidden_claims` metadata support deterministic normalized phrase checks. These lexical checks accept aliases for required facts but do not understand arbitrary paraphrases, so the G-Eval result remains necessary for semantic correctness.
 
-Each metric result has `status: "completed"` with a numeric score, or `status: "error"` with a `null` score, `error_type`, and provider/metric error reason. Execution errors are not treated as zero scores, and other metrics and cases continue. The CLI prints `METRIC ERROR` separately from `THRESHOLD FAIL` so provider issues are easy to distinguish from evaluated quality failures. Mean scores omit errored executions; any metric execution error still fails the threshold gate. If pricing is unset, estimated cost stays `null`.
+Correctness classification uses the G-Eval score, pass result, and rationale. A rationale that explicitly identifies partial or incomplete content yields `partially_correct`, even when its score reaches threshold. A passed result without such a rationale yields `correct`; zero or an explicit wrong-answer rationale yields `incorrect`; a low nonzero score with no clear rationale yields `needs_adjudication` and blocks the gate. The score alone cannot reliably separate partial from incorrect answers. Dataset polarity validation is deterministic when the response has a recognizable yes/no stance; an indeterminate stance is reported rather than treated as proof. For unanswerable cases, both abstention behavior and source-absence communication must pass. For answerable cases, an abstention behavior failure blocks the gate; source-absence communication is not applicable.
+
+Reports preserve expected and actual answers, expected context, actual retrieved context, each metric score/status/reason, answer correctness classification, abstention checks, judge configuration, execution errors, and an evaluation policy/DeepEval version. Judge tokens and cost are `null` because the current judge wrapper does not expose dependable usage for every call; application usage/cost fields refer to query calls.
+
+The gate remains strict and is evaluated per case. `passed` is true only when every applicable metric passes, correctness classification and deterministic constraints pass, applicable abstention checks pass, no judge execution errors exist, no suspected/confirmed/insufficient-evidence inconsistency is unresolved, and (for normal runs) aggregate and case-level baseline comparison passes. A legitimate Answer Relevancy penalty for irrelevant supplementary content is categorized separately; its metric threshold failure still blocks the gate. Aggregate means never override case failures. Case-level comparison checks each stable case/metric, newly failing metrics, material score drops, and missing or introduced IDs. CLI exit codes remain 0 for pass, 1 for a quality/regression failure, and 2 when the runner itself cannot complete.
+
+The new answer-correctness and abstention checks use the existing DeepEval judge model, so they remain model-based and can disagree with the reference. Judge-rationale contradiction detection is heuristic: it preserves the original metric score and rationale, and it cannot detect every judge contradiction. Unresolved findings block the gate; they are not proof that the judge is wrong. Dataset polarity, answerability, and fact metadata are reviewed inputs, not inferred labels. Per-case reports include `required_facts` and `forbidden_claims` when present in the dataset.
+
+Keep each dataset question and its expected answer at the same scope. If an expected answer includes an additional fact, ask for that fact in the question and include it in `required_facts` when it is mandatory. The answer-generation prompt now directs the model to state when the supplied source explicitly says a requested detail is not listed, while answering supported negative yes/no facts directly. It still instructs the model not to guess. This prompt cannot guarantee semantic correctness.
+
+Contextual Precision remains a weak ranking signal when retrieval returns only one node. With `CHUNK_SIZE=900` (words) and 120-word overlap, the current 455-word handbook is stored as one chunk, so the metric cannot compare the ranking of multiple nodes for these questions. Its custom rubric can still judge whether that node contains evidence for the expected answer. No retrieval redesign is implied by this limitation.
+
+Inconsistency detection uses conservative text and metadata heuristics to flag some cases where a failed metric rationale itself describes a direct/relevant answer, where a negative-polarity rationale calls a matching answer contradictory, or where Contextual Precision calls an answer-bearing expected passage irrelevant. These are adjudication signals only: the original score and rationale remain unchanged, no score is automatically passed, and other contradictions can be missed or findings can be false positives. The custom metric templates reduce known rubric ambiguity but cannot guarantee that a live judge follows the rubric or produces consistent reasoning.
+
+The RAG-specific metric templates are part of evaluation policy version 4. Their versions are recorded in each report and participate in baseline compatibility. Use a new baseline path such as `reports/baseline-quality-v5.json`; older baselines must not be reused or overwritten after this policy change.
+
+Each metric result has `status: "completed"` with a numeric score, `status: "error"` with a `null` score and error details, or `status: "not_applicable"` for a check that does not apply. Execution errors are not treated as zero scores, and other metrics and cases continue. The CLI prints `METRIC ERROR` separately from `THRESHOLD FAIL` so provider issues are easy to distinguish from evaluated quality failures. Mean scores omit errored and not-applicable checks; any metric execution error still fails the gate. If pricing is unset, estimated cost stays `null`.
+
+Baseline creation refuses an existing `--baseline-file` and writes a baseline only after reporting completes and the quality gate passes. A failed baseline run can still write its run report, exits 1, and leaves the baseline path untouched. `--output` and `--baseline-file` must resolve to distinct paths; a collision is rejected before evaluation starts. For a normal comparison run, the completed evaluation report is written first. If the baseline is missing, malformed, or incompatible, the report remains available at `--output`, the existing baseline is unchanged, and the command exits 2 because comparison did not complete. `--tolerance` must be finite and nonnegative; invalid values fail before evaluation starts. Baseline comparison also requires matching policy/DeepEval versions, thresholds, model configuration, and dataset hash. Retrieval mode is allowed to differ for the normal-versus-degraded demo.
+
+Evaluation reports can contain document text in expected and retrieved contexts, plus upstream exception messages. Avoid putting credentials, private keys, or other secrets in evaluation documents or prompts. The runner does not intentionally include API keys in reports, but provider exception text is retained for diagnosis.
 
 Use these repeatable commands from the repository root:
 
 ```powershell
-# Baseline: metric thresholds apply; regression_passed is null
-docker compose exec app uv run --no-sync python -m app.evaluate --baseline
+# Baseline: use a new path; regression_passed is null
+docker compose exec app uv run --no-sync python -m app.evaluate --baseline --baseline-file reports/baseline-quality-v5.json
 
 # Normal run: metric thresholds and regression comparison both apply
-docker compose exec app uv run --no-sync python -m app.evaluate --tolerance 0.05
+docker compose exec app uv run --no-sync python -m app.evaluate --baseline-file reports/baseline-quality-v5.json --tolerance 0.05
 ```
 
-The automated suite covers API validation and document operations, mocked ingestion, extraction/chunking/retrieval/cost behavior, dataset validation, all four metrics and execution errors, report gates, client reuse, and HTTP error messages. The PostgreSQL integration check remains optional and verifies pgvector, the HNSW cosine index, and vector query compatibility when `TEST_DATABASE_URL` is set.
+The automated suite covers API validation and document operations, mocked ingestion, extraction/chunking/retrieval/cost behavior, dataset validation, configured metric errors, correctness/abstention policy, inconsistency categories, report serialization, baseline and case-level regression gates, client reuse, and HTTP errors. Offline policy fixtures do not calibrate live judge reliability. The optional PostgreSQL integration tests verify pgvector/HNSW setup and run the production cosine retrieval query against deterministic vectors, checking ranking and top-k without OpenRouter.
 
 ## Testing and local development
 

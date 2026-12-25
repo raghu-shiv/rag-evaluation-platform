@@ -1,4 +1,6 @@
 import io
+import json
+from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -95,6 +97,58 @@ def test_openrouter_client_uses_configured_key_and_endpoint(monkeypatch):
         "api_key": "router-test-key",
         "base_url": "https://openrouter.ai/api/v1",
     }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("question", "context", "mock_answer", "prompt_requirement"),
+    [
+        (
+            "What is the rain barrel volume?",
+            "The handbook does not list the volume of the rain barrels.",
+            "The handbook doesn't specify the rain barrel volume, so I can't determine it.",
+            "If the context explicitly says the requested detail is not listed",
+        ),
+        (
+            "How much is membership?",
+            "Annual membership costs $120 per plot.",
+            "Annual membership costs $120 per plot.",
+            "Do not mention the source when the context contains a direct answer.",
+        ),
+        (
+            "Are dogs allowed?",
+            "Dogs are not allowed inside the fenced growing area.",
+            "No, dogs are not allowed inside the fenced growing area.",
+            "a negative fact such as something being prohibited or not provided is still an answer",
+        ),
+    ],
+)
+async def test_answer_prompt_handles_source_absence_normal_answers_and_negatives(
+    monkeypatch, question, context, mock_answer, prompt_requirement
+):
+    captured = {}
+
+    class FakeCompletions:
+        async def create(self, **kwargs):
+            captured.update(kwargs)
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content=mock_answer))],
+                usage=None,
+            )
+
+    class FakeAsyncOpenAI:
+        def __init__(self, **kwargs):
+            self.chat = SimpleNamespace(completions=FakeCompletions())
+
+    monkeypatch.setattr("app.services.settings.openrouter_api_key", "local-test-key")
+    monkeypatch.setattr("app.services.AsyncOpenAI", FakeAsyncOpenAI)
+    answer, usage = await OpenRouterProvider().answer(question, [context])
+
+    prompt = captured["messages"][0]["content"]
+    assert prompt_requirement in prompt
+    assert "Do not guess or invent missing facts." in prompt
+    assert answer == mock_answer
+    assert usage == {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
 
 
 def test_openrouter_provider_requires_key(monkeypatch):
@@ -220,3 +274,88 @@ async def test_query_normal_mode_retrieves_context_with_mocked_dependencies(monk
     assert calls["answer_contexts"] == ["retrieved fact"]
     assert result.contexts == [(chunk, document, 0.75)]
     assert result.usage["embedding_tokens"] == 5
+
+
+@pytest.mark.asyncio
+async def test_query_fixture_returns_relevant_and_irrelevant_passages_from_multiple_documents(
+    monkeypatch,
+):
+    fixture_path = Path(__file__).parent / "fixtures" / "retrieval_cases.jsonl"
+    cases = [json.loads(line) for line in fixture_path.read_text(encoding="utf-8").splitlines()]
+
+    class FakeDistance:
+        def label(self, name):
+            assert name == "distance"
+            return self
+
+    distance_expression = FakeDistance()
+
+    class FakeProvider:
+        last_embedding_tokens = 2
+
+        async def embed(self, texts):
+            assert len(texts) == 1
+            return [[0.1, 0.2]]
+
+        async def answer(self, question, contexts):
+            assert contexts[0] in {case["chunks"][0]["content"] for case in cases}
+            return "fixture answer", {
+                "prompt_tokens": 3,
+                "completion_tokens": 2,
+                "total_tokens": 5,
+            }
+
+    class FakeEmbedding:
+        def cosine_distance(self, vector):
+            assert vector == [0.1, 0.2]
+            return distance_expression
+
+    class FakeStatement:
+        def __init__(self):
+            self.requested_limit = None
+
+        def join(self, model):
+            return self
+
+        def order_by(self, value):
+            assert value is distance_expression
+            return self
+
+        def limit(self, value):
+            self.requested_limit = value
+            return self
+
+    class FakeSession:
+        def __init__(self, rows):
+            self.rows = rows
+            self.statement = None
+
+        async def execute(self, statement):
+            self.statement = statement
+            return SimpleNamespace(all=lambda: self.rows[: statement.requested_limit])
+
+    monkeypatch.setattr("app.services.settings.retrieval_mode", "normal")
+    monkeypatch.setattr("app.services.OpenRouterProvider", FakeProvider)
+    monkeypatch.setattr("app.services.Chunk", SimpleNamespace(embedding=FakeEmbedding()))
+    monkeypatch.setattr("app.services.Document", object())
+    monkeypatch.setattr("app.services.select", lambda *args: FakeStatement())
+
+    for case in cases:
+        assert [chunk["distance"] for chunk in case["chunks"]] == sorted(
+            chunk["distance"] for chunk in case["chunks"]
+        )
+        rows = [
+            (
+                SimpleNamespace(content=chunk["content"]),
+                SimpleNamespace(id=chunk["document_id"], filename=chunk["filename"]),
+                chunk["distance"],
+            )
+            for chunk in case["chunks"]
+        ]
+        session = FakeSession(rows)
+        result = await query(session, case["question"], top_k=case["top_k"])
+        retrieved = [chunk.content for chunk, _, _ in result.contexts]
+        assert retrieved == [chunk["content"] for chunk in case["chunks"]]
+        assert len({document.filename for _, document, _ in result.contexts}) == 3
+        assert case["chunks"][0]["relevance"] == "relevant"
+        assert any(chunk["relevance"] == "irrelevant" for chunk in case["chunks"])
