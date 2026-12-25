@@ -1,0 +1,12 @@
+.env
+.venv/
+.uv-cache/
+.uv-python/
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+*.py[cod]
+reports/*.json
+!reports/.gitkeep
+certs/*.pem
+*.db

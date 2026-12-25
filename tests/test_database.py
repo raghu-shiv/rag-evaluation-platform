@@ -1,0 +1,32 @@
+"""PostgreSQL integration check; enabled when TEST_DATABASE_URL is supplied."""
+
+import os
+
+import pytest
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import create_async_engine
+
+
+@pytest.mark.asyncio
+async def test_postgres_pgvector_extension():
+    url = os.getenv("TEST_DATABASE_URL")
+    if not url:
+        pytest.skip("Set TEST_DATABASE_URL to run PostgreSQL integration checks")
+    engine = create_async_engine(url)
+    try:
+        async with engine.connect() as connection:
+            extension = await connection.execute(
+                text("SELECT extname FROM pg_extension WHERE extname = 'vector'")
+            )
+            assert extension.scalar_one() == "vector"
+            index = await connection.execute(
+                text(
+                    "SELECT am.amname FROM pg_class AS idx "
+                    "JOIN pg_index AS i ON i.indexrelid = idx.oid "
+                    "JOIN pg_am AS am ON am.oid = idx.relam "
+                    "WHERE idx.relname = 'ix_chunks_embedding_cosine'"
+                )
+            )
+            assert index.scalar_one() == "hnsw"
+    finally:
+        await engine.dispose()
