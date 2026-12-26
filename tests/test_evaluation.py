@@ -934,6 +934,7 @@ def test_failed_direct_answer_rationale_is_not_misread_as_positive(case_id, reas
     finding = evaluation._judge_inconsistencies([case], threshold=0.7)[0]
 
     assert finding["category"] == "insufficient_evidence"
+    assert finding["status"] == "diagnostic_only"
     assert finding["evidence"] == ["available evidence does not establish a contradiction"]
     assert finding["score"] == 0.2
     assert finding["reason"] == reason
@@ -1203,7 +1204,7 @@ def test_matching_negative_polarity_alone_does_not_flag_answer_relevancy_conflic
     finding = evaluation._judge_inconsistencies([case], threshold=0.7)[0]
 
     assert finding["category"] == "insufficient_evidence"
-    assert finding["status"] == "requires_adjudication"
+    assert finding["status"] == "diagnostic_only"
     assert not any("polarity" in evidence for evidence in finding["evidence"])
     assert case["metrics"] == metrics_before
 
@@ -1270,7 +1271,7 @@ def test_answer_relevancy_inflected_contradiction_reason_is_flagged():
         ),
     ],
 )
-def test_negative_answer_relevancy_conflicts_require_adjudication(
+def test_negative_answer_relevancy_findings_use_category_status_policy(
     case_id, actual, expected, reason, expected_category
 ):
     case = {
@@ -1299,7 +1300,11 @@ def test_negative_answer_relevancy_conflicts_require_adjudication(
 
     finding = evaluation._judge_inconsistencies([case], threshold=0.7)[0]
     assert finding["category"] == expected_category
-    assert finding["status"] == "requires_adjudication"
+    assert finding["status"] == (
+        "diagnostic_only"
+        if expected_category == "insufficient_evidence"
+        else "requires_adjudication"
+    )
     assert case["metrics"] == metrics_before
 
 
@@ -1429,7 +1434,7 @@ def test_contextual_precision_answer_bearing_context_conflict_is_adjudicated(
     assert case["metrics"]["contextual_precision"]["passed"] is False
 
 
-def test_ambiguous_failed_metric_remains_pending_adjudication():
+def test_ambiguous_failed_metric_is_diagnostic_only():
     case = {
         "case_id": "ambiguous-case",
         "actual_output": "A short answer.",
@@ -1455,7 +1460,7 @@ def test_ambiguous_failed_metric_remains_pending_adjudication():
 
     finding = evaluation._judge_inconsistencies([case], threshold=0.7)[0]
     assert finding["category"] == "insufficient_evidence"
-    assert finding["status"] == "requires_adjudication"
+    assert finding["status"] == "diagnostic_only"
 
 
 @pytest.mark.parametrize(
@@ -1548,7 +1553,7 @@ def test_parking_answer_relevancy_self_contradiction_is_not_legitimate():
     assert case["metrics"] == metrics_before
 
 
-def test_ambiguous_failed_metric_stays_pending_adjudication():
+def test_ambiguous_relevancy_finding_stays_diagnostic_only():
     case = {
         "case_id": "uncertain-answer",
         "actual_output": "A short answer.",
@@ -1574,7 +1579,7 @@ def test_ambiguous_failed_metric_stays_pending_adjudication():
 
     finding = evaluation._judge_inconsistencies([case], threshold=0.7)[0]
     assert finding["category"] == "insufficient_evidence"
-    assert finding["status"] == "requires_adjudication"
+    assert finding["status"] == "diagnostic_only"
 
 
 def test_quality_gate_separates_metric_failure_from_judge_inconsistency():
@@ -1620,6 +1625,121 @@ def test_quality_gate_separates_metric_failure_from_judge_inconsistency():
     assert gate["passed"] is False
 
 
+def test_insufficient_evidence_is_diagnostic_but_metric_failure_still_blocks_gate():
+    metric_results = {
+        name: {"status": "completed", "score": 0.9, "passed": True, "reason": "ok"}
+        for name in evaluation.METRIC_NAMES
+    }
+    metric_results["answer_relevancy"] = {
+        "status": "completed",
+        "score": 0.2,
+        "passed": False,
+        "reason": "The answer may need additional detail.",
+    }
+    record = {
+        "case_id": "uncertain-answer",
+        "metric_threshold": 0.7,
+        "answerability": "answerable",
+        "expected_answer_polarity": "not_applicable",
+        "expected_output": "A supported answer.",
+        "actual_output": "A short answer.",
+        "expected_context": "A source passage.",
+        "retrieval_context": ["A source passage."],
+        "metrics": metric_results,
+        "answer_correctness_class": "correct",
+        "abstention_correctness": {"status": "completed", "passed": True, "reason": "Answered."},
+    }
+    metric_results_before = json.loads(json.dumps(metric_results))
+
+    gate = evaluation._quality_gate([record], metric_thresholds_passed=False)
+
+    finding = gate["judge_inconsistencies_requiring_adjudication"][0]
+    assert finding["category"] == "insufficient_evidence"
+    assert finding["status"] == "diagnostic_only"
+    assert finding["score"] == 0.2
+    assert finding["reason"] == metric_results_before["answer_relevancy"]["reason"]
+    assert gate["checks"]["judge_consistency_passed"] is True
+    assert gate["checks"]["metric_thresholds_passed"] is False
+    assert gate["metric_threshold_failures"][0]["metric"] == "answer_relevancy"
+    assert gate["passed"] is False
+    assert record["metrics"] == metric_results_before
+
+
+@pytest.mark.parametrize("category", ["confirmed_inconsistency", "suspected_inconsistency"])
+def test_confirmed_and_suspected_findings_remain_gate_blockers(monkeypatch, category):
+    metric_results = {
+        name: {"status": "completed", "score": 0.9, "passed": True, "reason": "ok"}
+        for name in evaluation.METRIC_NAMES
+    }
+    record = {
+        "case_id": "answer-case",
+        "metric_threshold": 0.7,
+        "answerability": "answerable",
+        "expected_answer_polarity": "not_applicable",
+        "expected_output": "The answer.",
+        "actual_output": "The answer.",
+        "expected_context": "The source.",
+        "retrieval_context": ["The source."],
+        "metrics": metric_results,
+        "answer_correctness_class": "correct",
+        "abstention_correctness": {"status": "completed", "passed": True, "reason": "Answered."},
+    }
+    finding = {
+        "case_id": record["case_id"],
+        "metric": "answer_relevancy",
+        "score": 0.9,
+        "threshold": 0.7,
+        "reason": "Synthetic rationale conflict.",
+        "evidence": ["synthetic test evidence"],
+        "category": category,
+        "status": "requires_adjudication",
+    }
+    monkeypatch.setattr(evaluation, "_judge_inconsistencies", lambda *_: [finding])
+
+    gate = evaluation._quality_gate([record], metric_thresholds_passed=True)
+
+    assert gate["judge_inconsistencies_requiring_adjudication"] == [finding]
+    assert gate["checks"]["judge_consistency_passed"] is False
+    assert gate["passed"] is False
+
+
+def test_diagnostic_only_finding_does_not_block_otherwise_passing_gate(monkeypatch):
+    metric_results = {
+        name: {"status": "completed", "score": 0.9, "passed": True, "reason": "ok"}
+        for name in evaluation.METRIC_NAMES
+    }
+    record = {
+        "case_id": "answer-case",
+        "metric_threshold": 0.7,
+        "answerability": "answerable",
+        "expected_answer_polarity": "not_applicable",
+        "expected_output": "The answer.",
+        "actual_output": "The answer.",
+        "expected_context": "The source.",
+        "retrieval_context": ["The source."],
+        "metrics": metric_results,
+        "answer_correctness_class": "correct",
+        "abstention_correctness": {"status": "completed", "passed": True, "reason": "Answered."},
+    }
+    finding = {
+        "case_id": record["case_id"],
+        "metric": "answer_relevancy",
+        "score": 0.9,
+        "threshold": 0.7,
+        "reason": "No contradiction can be established.",
+        "evidence": ["diagnostic evidence"],
+        "category": "insufficient_evidence",
+        "status": "diagnostic_only",
+    }
+    monkeypatch.setattr(evaluation, "_judge_inconsistencies", lambda *_: [finding])
+
+    gate = evaluation._quality_gate([record], metric_thresholds_passed=True)
+
+    assert gate["judge_inconsistencies_requiring_adjudication"] == [finding]
+    assert gate["checks"]["judge_consistency_passed"] is True
+    assert gate["passed"] is True
+
+
 def test_legitimate_relevancy_penalty_is_reported_but_not_called_inconsistent():
     case = {
         "case_id": "supplementary-answer",
@@ -1648,6 +1768,14 @@ def test_legitimate_relevancy_penalty_is_reported_but_not_called_inconsistent():
     assert finding["category"] == "legitimate_metric_failure"
     assert finding["status"] == "resolved_metric_failure"
     assert case["metrics"] == metrics_before
+
+    gate = evaluation._quality_gate([case], metric_thresholds_passed=False)
+    assert gate["judge_inconsistencies_requiring_adjudication"][0]["category"] == (
+        "legitimate_metric_failure"
+    )
+    assert gate["checks"]["judge_consistency_passed"] is True
+    assert gate["checks"]["metric_thresholds_passed"] is False
+    assert gate["passed"] is False
 
 
 def test_quality_gate_separates_metric_execution_errors():
@@ -2124,8 +2252,17 @@ def test_cli_exit_code_matches_baseline_report_status(
     assert baseline.exists() is metric_pass
 
 
-def test_cli_prints_finding_evidence_and_quality_failure_exits_one(
-    tmp_path, monkeypatch, capsys
+@pytest.mark.parametrize(
+    ("category", "status", "label"),
+    [
+        ("confirmed_inconsistency", "requires_adjudication", "CONFIRMED INCONSISTENCY"),
+        ("suspected_inconsistency", "requires_adjudication", "SUSPECTED INCONSISTENCY"),
+        ("insufficient_evidence", "diagnostic_only", "INSUFFICIENT EVIDENCE (DIAGNOSTIC)"),
+        ("legitimate_metric_failure", "resolved_metric_failure", "LEGITIMATE METRIC FAILURE"),
+    ],
+)
+def test_cli_prints_category_specific_finding_and_quality_failure_exits_one(
+    tmp_path, monkeypatch, capsys, category, status, label
 ):
     async def fake_run(*args):
         report = _report(metric_thresholds_passed=False)
@@ -2134,8 +2271,8 @@ def test_cli_prints_finding_evidence_and_quality_failure_exits_one(
                 {
                     "case_id": "dogs",
                     "metric": "answer_relevancy",
-                    "category": "suspected_inconsistency",
-                    "status": "requires_adjudication",
+                    "category": category,
+                    "status": status,
                     "evidence": ["polarity matched", "judge rationale says relevant"],
                 }
             ]
@@ -2159,7 +2296,9 @@ def test_cli_prints_finding_evidence_and_quality_failure_exits_one(
     )
 
     assert evaluation.main() == 1
-    assert "polarity matched; judge rationale says relevant" in capsys.readouterr().err
+    error_output = capsys.readouterr().err
+    assert label in error_output
+    assert "polarity matched; judge rationale says relevant" in error_output
     assert output.exists()
     assert not baseline.exists()
 
@@ -2408,6 +2547,20 @@ def test_rejects_failed_baseline(tmp_path):
 
     with pytest.raises(ValueError, match="did not pass"):
         evaluation.validate_baseline(report, baseline)
+
+
+def test_policy_v7_rejects_v6_baseline_without_modifying_it(tmp_path):
+    baseline_file = _baseline(tmp_path / "baseline-v6.json")
+    baseline = json.loads(baseline_file.read_text(encoding="utf-8"))
+    baseline["evaluation_metadata"]["policy_version"] = "6"
+    baseline_file.write_text(json.dumps(baseline), encoding="utf-8")
+    original = baseline_file.read_bytes()
+    report = _report(metric_thresholds_passed=True)
+
+    assert evaluation.EVALUATION_POLICY_VERSION == "7"
+    with pytest.raises(ValueError, match="Evaluation policy version mismatch"):
+        evaluation.validate_baseline(report, baseline)
+    assert baseline_file.read_bytes() == original
 
 
 def test_rejects_dataset_mismatch(tmp_path):

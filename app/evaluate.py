@@ -46,7 +46,7 @@ CORE_METRIC_NAMES = (
 ANSWER_CORRECTNESS_NAME = "answer_correctness"
 ABSTENTION_METRIC_NAMES = ("abstention_behavior", "source_absence_communication")
 METRIC_NAMES = (*CORE_METRIC_NAMES, ANSWER_CORRECTNESS_NAME, *ABSTENTION_METRIC_NAMES)
-EVALUATION_POLICY_VERSION = "6"
+EVALUATION_POLICY_VERSION = "7"
 VALID_ANSWERABILITY = {"answerable", "unanswerable"}
 VALID_POLARITIES = {"affirmative", "negative", "not_applicable"}
 
@@ -660,9 +660,12 @@ def _judge_inconsistencies(cases: list[dict[str, Any]], threshold: float) -> lis
                     "evidence": evidence,
                     "category": category,
                     "status": (
-                        "resolved_metric_failure"
-                        if category == "legitimate_metric_failure"
-                        else "requires_adjudication"
+                        {
+                            "confirmed_inconsistency": "requires_adjudication",
+                            "suspected_inconsistency": "requires_adjudication",
+                            "insufficient_evidence": "diagnostic_only",
+                            "legitimate_metric_failure": "resolved_metric_failure",
+                        }[category]
                     ),
                 }
             )
@@ -915,13 +918,15 @@ def _quality_gate(
     all_inconsistencies = _judge_inconsistencies(
         records, records[0].get("metric_threshold", 0.7) if records else 0.7
     )
-    unresolved_inconsistencies = [
-        item for item in all_inconsistencies if item["category"] != "legitimate_metric_failure"
+    blocking_inconsistencies = [
+        item
+        for item in all_inconsistencies
+        if item["category"] not in {"insufficient_evidence", "legitimate_metric_failure"}
     ]
     answer_correctness_passed = not answer_correctness_failures
     abstention_passed = not abstention_failures
     judge_errors_passed = not judge_execution_errors
-    judge_consistency_passed = not unresolved_inconsistencies
+    judge_consistency_passed = not blocking_inconsistencies
     metric_results_complete_passed = not missing_metric_results
     metric_applicability_passed = not non_applicable_metrics
     checks = {
@@ -955,8 +960,11 @@ def _quality_gate(
             "retrieval-coverage failure.",
             "Answer correctness and applicable abstention checks must pass.",
             "Judge execution errors fail the gate.",
-            "A flagged judge inconsistency requires adjudication and fails the gate "
-            "until resolved.",
+            "Confirmed and suspected judge inconsistencies require adjudication and fail the gate.",
+            "Insufficient-evidence findings are diagnostic only; metric threshold failures "
+            "remain independently blocking.",
+            "Legitimate metric failures are reported separately and remain subject to "
+            "metric thresholds.",
             "For normal runs, baseline regression comparison must also pass.",
         ],
     }
@@ -1481,9 +1489,17 @@ def main() -> int:
                 if isinstance(evidence, list)
                 else str(evidence)
             )
+            category_labels = {
+                "confirmed_inconsistency": "CONFIRMED INCONSISTENCY",
+                "suspected_inconsistency": "SUSPECTED INCONSISTENCY",
+                "insufficient_evidence": "INSUFFICIENT EVIDENCE (DIAGNOSTIC)",
+                "legitimate_metric_failure": "LEGITIMATE METRIC FAILURE",
+            }
+            category = finding.get("category", "unclassified")
+            label = category_labels.get(category, "UNCLASSIFIED FINDING")
             print(
-                f"JUDGE INCONSISTENCY {finding['case_id']} {finding['metric']}: "
-                f"[{finding.get('category', 'unclassified')}] {evidence_text}; "
+                f"{label} {finding['case_id']} {finding['metric']}: "
+                f"{evidence_text}; "
                 f"{finding.get('status', 'requires_adjudication')}",
                 file=sys.stderr,
             )

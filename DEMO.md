@@ -37,7 +37,7 @@ Point out the answer, retrieved contexts, cosine scores, timing fields, and toke
 
 ```powershell
 # Use an explicit path that does not already exist; baselines are never overwritten.
-docker compose exec app uv run --no-sync python -m app.evaluate --baseline --baseline-file reports/baseline-quality-v6.json
+docker compose exec app uv run --no-sync python -m app.evaluate --baseline --baseline-file reports/baseline-quality-v7.json
 ```
 
 This runs all 30 cases through the real API. It evaluates the four existing metrics, answer correctness, answerability behavior, and (for the unanswerable barrel-volume case) source-absence communication. The configured OpenRouter chat model serves as the judge. Baseline `regression_passed` is null; `passed` reflects all quality-gate checks.
@@ -55,16 +55,16 @@ Keep each question and expected answer at the same scope. Questions that ask for
 ## 5. View metric results
 
 ```powershell
-Get-Content reports/baseline-quality-v6.json | ConvertFrom-Json | Select-Object run_id,metric_thresholds_passed,regression_passed,passed,metric_means,metric_execution_statuses,quality_gate,evaluation_metadata | ConvertTo-Json -Depth 8
+Get-Content reports/baseline-quality-v7.json | ConvertFrom-Json | Select-Object run_id,metric_thresholds_passed,regression_passed,passed,metric_means,metric_execution_statuses,quality_gate,evaluation_metadata | ConvertTo-Json -Depth 8
 ```
 
-Each case includes expected and actual answers, expected and retrieved contexts, answerability/polarity, separate correctness and grounding status, deterministic validation, abstention results, and metric scores/reasons. Unresolved suspected judge inconsistencies block `passed`; legitimate relevancy penalties remain metric failures. Judge token usage and judge cost remain null.
+Each case includes expected and actual answers, expected and retrieved contexts, answerability/polarity, separate correctness and grounding status, deterministic validation, abstention results, and metric scores/reasons. `confirmed_inconsistency` and `suspected_inconsistency` block the gate and require adjudication. `insufficient_evidence` remains visible as a diagnostic, not proof of contradiction, and `legitimate_metric_failure` remains distinct. Any failed metric still independently blocks `passed`. Judge token usage and judge cost remain null.
 
-Judge-rationale contradiction detection uses conservative heuristics for explicit relevance/contradiction language and answer-bearing context. Findings require adjudication; original metric results are not changed, and missed contradictions or false positives remain possible. Reports may contain retrieved document text and upstream exception messages; keep secrets out of evaluation documents and prompts. Dataset `required_facts` and `forbidden_claims` metadata are included in per-case reports when supplied.
+Judge-rationale contradiction detection uses conservative heuristics for explicit relevance/contradiction language and answer-bearing context. Confirmed and suspected findings require adjudication; insufficient evidence is diagnostic-only, while recognized legitimate metric failures remain separately reported. Original metric results are not changed, and missed contradictions or false positives remain possible. Reports may contain retrieved document text and upstream exception messages; keep secrets out of evaluation documents and prompts. Dataset `required_facts` and `forbidden_claims` metadata are included in per-case reports when supplied.
 
 The handbook is about 455 words. With `CHUNK_SIZE=900` words, it is stored as one chunk. Contextual Precision then has a single retrieved node to judge and provides little ranking evidence, even though that node contains the relevant facts. Its rubric checks the whole node for answer-bearing evidence but cannot compare rankings when there is only one node. This demo documents that limitation without altering retrieval or metric scores.
 
-Evaluation policy version 6 includes answerability-aware Answer Relevancy, empty-context handling, retrieval coverage, and Contextual Precision verdict-count validation. Reports record the policy and metric-definition versions, and baseline validation rejects reports produced under older policies. The existing `reports/baseline-quality-v5.json` is preserved and incompatible with this policy. Use the new `reports/baseline-quality-v6.json` path only when intentionally creating a future baseline; this task does not create it.
+Evaluation policy version 7 includes the v6 evaluation behavior and separates judge inconsistency findings from diagnostic uncertainty. Confirmed and suspected inconsistencies block the judge-consistency check and require adjudication. Insufficient-evidence findings remain visible with `status: "diagnostic_only"` and do not block that check because they do not establish a contradiction. Legitimate metric failures are also non-blocking for judge consistency. Failed metrics still independently fail `metric_thresholds_passed`, so no finding category converts a metric failure into a pass. The existing `reports/baseline-quality-v6.json` is preserved but incompatible with v7; use a new `reports/baseline-quality-v7.json` path only after intentionally authorizing a v7 baseline. This task does not create one.
 
 When retrieval is empty, Faithfulness and Contextual Precision are recorded as `not_applicable` with null scores and are omitted from metric means and denominators. A metric with no applicable results cannot satisfy its threshold. With non-empty retrieval, Contextual Precision requires one judge verdict for each retrieved node; a count mismatch is recorded as an execution error without calculating a score. Every answerable case must have at least one retrieved context, so successful empty retrieval fails the quality gate. Empty retrieval for an unanswerable case does not fail answerable-only coverage; its abstention and source-absence checks remain active, as does Contextual Recall when expected context is provided.
 
@@ -86,11 +86,11 @@ Ask the same question again. The API now returns an empty `contexts` array and i
 ## 7. Detect the regression
 
 ```powershell
-docker compose exec app uv run --no-sync python -m app.evaluate --baseline-file reports/baseline-quality-v6.json --tolerance 0.05
+docker compose exec app uv run --no-sync python -m app.evaluate --baseline-file reports/baseline-quality-v7.json --tolerance 0.05
 $LASTEXITCODE
 ```
 
-The runner should exit nonzero for metric threshold failures, deterministic answer constraint failures, answerable-case retrieval-coverage failures, correctness or abstention failures, judge errors, unresolved judge inconsistencies, aggregate metric regressions, newly failing case/metric pairs, or material case-level score drops. Inspect `retrieval_coverage` and `regression_comparison.case_level` for per-case details. Empty contexts cannot produce a misleading passing Faithfulness or Contextual Precision score; empty retrieval for answerable cases independently fails coverage.
+The runner should exit nonzero for metric threshold failures, deterministic answer constraint failures, answerable-case retrieval-coverage failures, correctness or abstention failures, judge errors, confirmed or suspected judge inconsistencies, aggregate metric regressions, newly failing case/metric pairs, or material case-level score drops. Insufficient-evidence diagnostics do not independently fail judge consistency; a related failed metric still fails its own threshold check. Inspect `retrieval_coverage` and `regression_comparison.case_level` for per-case details. Empty contexts cannot produce a misleading passing Faithfulness or Contextual Precision score; empty retrieval for answerable cases independently fails coverage.
 
 ## 8. Review latency and cost, then restore
 
