@@ -889,6 +889,10 @@ def test_passing_correctness_with_not_incorrect_wording_is_not_flagged():
 @pytest.mark.parametrize(
     "rationale",
     [
+        "There are no discrepancies or contradictions present.",
+        "There are no contradictions or omissions.",
+        "There are no errors or inconsistencies.",
+        "The answer contains no material contradictions or factual errors.",
         (
             "There are no contradictions, indicating that the actual output aligns with "
             "the retrieval context."
@@ -934,14 +938,53 @@ def test_report_style_negated_contradiction_rationales_are_not_errors(rationale)
 
 
 @pytest.mark.parametrize(
-    "reason",
+    "rationale",
     [
-        "The answer is explicitly incorrect.",
-        "The answer is wrong and contradicts the expected answer.",
-        "The answer contradicts the expected answer.",
+        "The answer does not contain contradictions.",
+        "The answer doesn't contain any factual errors.",
+        "The output does not include omissions.",
+        "The response does not have material inconsistencies.",
     ],
 )
-def test_passing_metric_with_explicit_wrong_rationale_remains_flagged(reason):
+def test_negated_error_with_intervening_verb_is_not_flagged(rationale):
+    metrics = {
+        name: {
+            "status": "completed",
+            "score": 1.0,
+            "passed": True,
+            "reason": rationale,
+        }
+        for name in ("answer_correctness", "faithfulness")
+    }
+    case = {
+        "case_id": "intervening-negation",
+        "actual_output": "Supported answer.",
+        "expected_output": "Supported answer.",
+        "expected_context": "Supporting evidence.",
+        "retrieval_context": ["Supporting evidence."],
+        "expected_answer_polarity": "not_applicable",
+        "metrics": metrics,
+    }
+    before = json.loads(json.dumps(metrics))
+
+    assert evaluation._rationale_explicitly_identifies_error(rationale) is False
+    assert evaluation._classify_answer_correctness(metrics, 0.7) == "correct"
+    assert evaluation._judge_inconsistencies([case], 0.7) == []
+    assert case["metrics"] == before
+
+
+@pytest.mark.parametrize(
+    ("reason", "expected_class"),
+    [
+        ("The answer contains contradictions.", "needs_adjudication"),
+        ("The answer is incorrect.", "needs_adjudication"),
+        ("The answer is wrong.", "needs_adjudication"),
+        ("The answer contradicts the expected answer.", "needs_adjudication"),
+        ("The answer contradicts the source.", "needs_adjudication"),
+        ("The output omits a required fact.", "partially_correct"),
+    ],
+)
+def test_passing_metric_with_explicit_error_rationale_remains_flagged(reason, expected_class):
     correctness = {"status": "completed", "score": 0.9, "passed": True, "reason": reason}
     case = {
         "case_id": "contradictory-judge",
@@ -954,10 +997,51 @@ def test_passing_metric_with_explicit_wrong_rationale_remains_flagged(reason):
     }
     before = json.loads(json.dumps(case["metrics"]))
 
-    assert evaluation._classify_answer_correctness(case["metrics"], 0.7) == "needs_adjudication"
+    assert evaluation._classify_answer_correctness(case["metrics"], 0.7) == expected_class
     finding = evaluation._judge_inconsistencies([case], 0.7)[0]
     assert finding["category"] == "suspected_inconsistency"
     assert finding["status"] == "requires_adjudication"
+    assert case["metrics"] == before
+
+
+@pytest.mark.parametrize(
+    "rationale",
+    [
+        "The answer does not contain errors, but the output contains factual contradictions.",
+        "The answer does not contain errors and the output contains factual contradictions.",
+    ],
+)
+def test_negative_phrase_does_not_hide_later_affirmative_error_claim(rationale):
+    metrics = {
+        "answer_correctness": {
+            "status": "completed",
+            "score": 1.0,
+            "passed": True,
+            "reason": rationale,
+        },
+        "faithfulness": {
+            "status": "completed",
+            "score": 1.0,
+            "passed": True,
+            "reason": rationale,
+        },
+    }
+    case = {
+        "case_id": "scoped-negation",
+        "actual_output": "Answer.",
+        "expected_output": "Expected answer.",
+        "expected_context": "Evidence.",
+        "retrieval_context": ["Evidence."],
+        "expected_answer_polarity": "not_applicable",
+        "metrics": metrics,
+    }
+    before = json.loads(json.dumps(metrics))
+
+    assert evaluation._rationale_explicitly_identifies_error(rationale) is True
+    assert evaluation._classify_answer_correctness(metrics, 0.7) == "needs_adjudication"
+    findings = evaluation._judge_inconsistencies([case], 0.7)
+    assert len(findings) == 2
+    assert all(finding["category"] == "suspected_inconsistency" for finding in findings)
     assert case["metrics"] == before
 
 

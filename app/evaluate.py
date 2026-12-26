@@ -472,19 +472,38 @@ def _classify_answer_correctness(
 
 def _rationale_explicitly_identifies_error(reason: str) -> bool:
     """Detect affirmative error claims while ignoring explicitly negated wording."""
-    negated_error = re.compile(
+    error_term = (
+        r"incorrect|wrong|contradiction\w*|contradict\w*|opposite|"
+        r"omission\w*|omit\w*|error\w*|inconsisten\w*|discrepanc\w*|inaccurac\w*"
+    )
+    modifiers = r"(?:(?:any|material|factual|actual|clearly|necessarily)\s+)*"
+    coordinated_terms = rf"(?:{error_term})\b(?:\s+(?:and|or)\s+{modifiers}(?:{error_term})\b)*"
+    direct_negation = re.compile(
         r"\b(?:no|without|not|never|does not|doesn't|do not|don't|is not|isn't|did not|didn't)\s+"
-        r"(?:(?:any|material|factually|actually|clearly|necessarily)\s+)*"
-        r"(?:incorrect|wrong|contradiction\w*|contradict\w*|opposite)\b"
+        + modifiers
+        + coordinated_terms
     )
-    unnegated_reason = negated_error.sub("", reason.casefold())
-    return bool(
-        re.search(
-            r"\b(?:incorrect|wrong|contradict\w*|factually false)\b|"
-            r"\bopposite of (?:the )?(?:expected answer|correct answer)\b",
-            unnegated_reason,
-        )
+    negated_verb = re.compile(
+        r"\b(?:does not|doesn't|do not|don't|did not|didn't|is not|isn't|was not|wasn't|"
+        r"were not|weren't)\s+(?:contain\w*|include\w*|have|show\w*|present\w*)\s+"
+        + modifiers
+        + coordinated_terms
     )
+    affirmative_error = re.compile(
+        r"\b(?:incorrect|wrong|contradiction\w*|contradict\w*|omission\w*|omit\w*|"
+        r"error\w*|inconsisten\w*|discrepanc\w*|inaccurac\w*)\b|"
+        r"\bopposite of (?:the )?(?:expected answer|correct answer)\b|"
+        r"\bfactually false\b"
+    )
+    # Negation may apply to a coordinated list, but must not leak across a contrast
+    # boundary and hide an independent affirmative error claim later in the rationale.
+    clauses = re.split(r"\b(?:but|however|yet|although|though|nevertheless)\b", reason.casefold())
+    for clause in clauses:
+        unnegated_clause = direct_negation.sub("", clause)
+        unnegated_clause = negated_verb.sub("", unnegated_clause)
+        if affirmative_error.search(unnegated_clause):
+            return True
+    return False
 
 
 def _grounding_status(metrics: dict[str, MetricResult]) -> str:
