@@ -36,6 +36,9 @@ Point out the answer, retrieved contexts, cosine scores, timing fields, and toke
 ## 4. Run the baseline evaluation
 
 ```powershell
+# Safe, provider-free check of dataset and expected metric.measure() plan.
+uv run python -m app.preflight
+
 # Use an explicit path that does not already exist; baselines are never overwritten.
 docker compose exec app uv run --no-sync python -m app.evaluate --baseline --baseline-file reports/baseline-quality-v7.json
 ```
@@ -58,7 +61,7 @@ Keep each question and expected answer at the same scope. Questions that ask for
 Get-Content reports/baseline-quality-v7.json | ConvertFrom-Json | Select-Object run_id,metric_thresholds_passed,regression_passed,passed,metric_means,metric_execution_statuses,quality_gate,evaluation_metadata | ConvertTo-Json -Depth 8
 ```
 
-Each case includes expected and actual answers, expected and retrieved contexts, answerability/polarity, separate correctness and grounding status, deterministic validation, abstention results, and metric scores/reasons. `confirmed_inconsistency` and `suspected_inconsistency` block the gate and require adjudication. `insufficient_evidence` remains visible as a diagnostic, not proof of contradiction, and `legitimate_metric_failure` remains distinct. Any failed metric still independently blocks `passed`. Judge token usage and judge cost remain null.
+Each case includes expected and actual answers, expected and retrieved contexts, answerability/polarity, separate correctness and grounding status, deterministic validation, abstention results, and metric scores/reasons. `confirmed_inconsistency` and `suspected_inconsistency` block the gate and require adjudication. `insufficient_evidence` remains visible as a diagnostic, not proof of contradiction, and `legitimate_metric_failure` remains distinct. Any failed metric still independently blocks `passed`. Review `application_usage`, `judge_usage`, `application_estimated_cost_usd`, `judge_estimated_cost_usd`, and `judge_provider_reported_cost_usd` separately. Missing usage is null and marked incomplete; it never changes metric results or the quality gate. Application retries/failures are not currently visible in query response usage, so the overall estimated total remains partial.
 
 Judge-rationale contradiction detection uses conservative heuristics for explicit relevance/contradiction language and answer-bearing context. Confirmed and suspected findings require adjudication; insufficient evidence is diagnostic-only, while recognized legitimate metric failures remain separately reported. Original metric results are not changed, and missed contradictions or false positives remain possible. Reports may contain retrieved document text and upstream exception messages; keep secrets out of evaluation documents and prompts. Dataset `required_facts` and `forbidden_claims` metadata are included in per-case reports when supplied.
 
@@ -100,6 +103,9 @@ $report = Get-Content $latest.FullName | ConvertFrom-Json
 $report.latency_ms | ConvertTo-Json -Depth 5
 $report.token_usage | ConvertTo-Json
 $report.estimated_cost_usd
+$report.application_usage | ConvertTo-Json -Depth 6
+$report.judge_usage | ConvertTo-Json -Depth 8
+$report.cost_accounting_warnings
 $env:RETRIEVAL_MODE = 'normal'
 docker compose up -d --force-recreate app
 for ($i = 0; $i -lt 30; $i++) {

@@ -8,6 +8,8 @@ from deepeval.test_case import LLMTestCase, SingleTurnParams
 
 import app.evaluate as evaluation
 
+_RealSyncClient = httpx.Client
+
 
 def _test_model_configuration():
     return {
@@ -2077,6 +2079,16 @@ def _mock_runner_dependencies(monkeypatch):
     monkeypatch.setattr(evaluation.settings, "openrouter_api_key", "test-key")
     monkeypatch.setattr(evaluation, "GPTModel", lambda **kwargs: object())
     monkeypatch.setattr(
+        evaluation.httpx,
+        "Client",
+        lambda **kwargs: _RealSyncClient(
+            transport=httpx.MockTransport(
+                lambda request: httpx.Response(500, request=request)
+            ),
+            **kwargs,
+        ),
+    )
+    monkeypatch.setattr(
         evaluation,
         "make_metrics",
         lambda threshold, judge: {name: _Metric() for name in evaluation.METRIC_NAMES},
@@ -2108,10 +2120,13 @@ async def test_evaluation_reuses_one_httpx_client_sequentially(tmp_path, monkeyp
 
     monkeypatch.setattr(evaluation.httpx, "AsyncClient", FakeClient)
     report = await evaluation.run_evaluation("http://service.test", dataset, 0.7)
-    assert len(instances) == 1
-    assert instances[0].kwargs == {"base_url": "http://service.test", "timeout": 180}
-    assert instances[0].case_ids == ["question 0", "question 1", "question 2"]
-    assert instances[0].closed is True
+    query_clients = [
+        instance for instance in instances if instance.kwargs.get("base_url") == "http://service.test"
+    ]
+    assert len(query_clients) == 1
+    assert query_clients[0].kwargs == {"base_url": "http://service.test", "timeout": 180}
+    assert query_clients[0].case_ids == ["question 0", "question 1", "question 2"]
+    assert all(instance.closed for instance in instances)
     assert report["dataset"]["case_count"] == 3
     assert report["cases"][0]["expected_context"] == "context"
     assert report["cases"][0]["actual_retrieval_context"][0]["content"] == "context"
@@ -2126,8 +2141,16 @@ async def test_evaluation_reuses_one_httpx_client_sequentially(tmp_path, monkeyp
         report["metric_model_configuration"]["answer_relevancy"]["evaluation_template"]
         == evaluation.METRIC_TEMPLATE_VERSIONS["answer_relevancy"]
     )
-    assert report["evaluation_metadata"]["judge_token_usage"] is None
+    assert report["evaluation_metadata"]["judge_token_usage"] == {
+        "prompt_tokens": None,
+        "completion_tokens": None,
+        "total_tokens": None,
+    }
     assert report["evaluation_metadata"]["judge_estimated_cost_usd"] is None
+    assert report["judge_usage"]["accounting_status"] == "unavailable"
+    assert report["application_usage"]["query_response_usage_complete"] is True
+    assert report["application_usage"]["provider_attempt_accounting_complete"] is False
+    assert report["passed"] is True
     assert (
         report["evaluation_metadata"]["execution_plan"]["total_expected_metric_measure_calls"]
         == 18

@@ -11,11 +11,15 @@ import re
 import statistics
 import sys
 import time
+from contextlib import AsyncExitStack
 from datetime import UTC, datetime
 from importlib.metadata import version
 from pathlib import Path
 from typing import Any, Literal, NotRequired, TypedDict
 from uuid import uuid4
+
+# DeepEval reads this setting during import and may otherwise perform telemetry calls.
+os.environ.setdefault("DEEPEVAL_TELEMETRY_OPT_OUT", "true")
 
 import httpx
 from deepeval.metrics import (
@@ -29,6 +33,15 @@ from deepeval.test_case import LLMTestCase, SingleTurnParams
 from pydantic import ValidationError
 
 from app.config import settings
+from app.evaluation_plan import (
+    ABSTENTION_METRIC_NAMES,
+    ANSWER_CORRECTNESS_NAME,
+    METRIC_NAMES,
+    evaluation_execution_plan,
+    load_dataset,
+)
+from app.evaluation_plan import CORE_METRIC_NAMES as _CORE_METRIC_NAMES
+from app.judge_usage import JudgeUsageRecorder, metric_request_scope
 from app.metric_templates import (
     ANSWER_RELEVANCY_CRITERIA,
     METRIC_TEMPLATE_VERSIONS,
@@ -37,18 +50,8 @@ from app.metric_templates import (
 from app.schemas import QueryResponse
 
 logger = logging.getLogger(__name__)
-CORE_METRIC_NAMES = (
-    "faithfulness",
-    "answer_relevancy",
-    "contextual_precision",
-    "contextual_recall",
-)
-ANSWER_CORRECTNESS_NAME = "answer_correctness"
-ABSTENTION_METRIC_NAMES = ("abstention_behavior", "source_absence_communication")
-METRIC_NAMES = (*CORE_METRIC_NAMES, ANSWER_CORRECTNESS_NAME, *ABSTENTION_METRIC_NAMES)
+CORE_METRIC_NAMES = _CORE_METRIC_NAMES
 EVALUATION_POLICY_VERSION = "7"
-VALID_ANSWERABILITY = {"answerable", "unanswerable"}
-VALID_POLARITIES = {"affirmative", "negative", "not_applicable"}
 
 
 def _parse_tolerance(value: str) -> float:
@@ -137,94 +140,6 @@ class CardinalityValidatedContextualPrecisionMetric(ContextualPrecisionMetric):
 
 class EvaluationRequestError(RuntimeError):
     """A query request failed for a specific dataset case."""
-
-
-def load_dataset(path: Path) -> list[dict[str, str]]:
-    cases: list[dict[str, str]] = []
-    for line_number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
-        if not line.strip():
-            continue
-        try:
-            item = json.loads(line)
-        except json.JSONDecodeError as exc:
-            raise ValueError(f"Invalid JSON in {path} at line {line_number}: {exc}") from exc
-        required = {"id", "input", "expected_output", "expected_context", "category"}
-        if not isinstance(item, dict) or not required <= item.keys():
-            missing = sorted(required - item.keys()) if isinstance(item, dict) else sorted(required)
-            raise ValueError(f"Dataset case at line {line_number} is missing fields: {missing}")
-        if not all(isinstance(item[key], str) and item[key].strip() for key in required):
-            raise ValueError(f"Dataset case at line {line_number} has empty or non-string fields")
-        item.setdefault("answerability", "answerable")
-        item.setdefault("expected_answer_polarity", "not_applicable")
-        if (
-            not isinstance(item["answerability"], str)
-            or item["answerability"] not in VALID_ANSWERABILITY
-        ):
-            raise ValueError(
-                f"Dataset case at line {line_number} has invalid answerability: "
-                f"{item['answerability']!r}"
-            )
-        if (
-            not isinstance(item["expected_answer_polarity"], str)
-            or item["expected_answer_polarity"] not in VALID_POLARITIES
-        ):
-            raise ValueError(
-                f"Dataset case at line {line_number} has invalid expected_answer_polarity: "
-                f"{item['expected_answer_polarity']!r}"
-            )
-        if (
-            item["answerability"] == "unanswerable"
-            and item["expected_answer_polarity"] != "not_applicable"
-        ):
-            raise ValueError(
-                f"Dataset case at line {line_number}: unanswerable cases "
-                "cannot have an answer polarity"
-            )
-        for field in ("required_facts", "forbidden_claims"):
-            values = item.get(field, [])
-            if not isinstance(values, list) or any(
-                not isinstance(value, str)
-                and not (
-                    field == "required_facts"
-                    and isinstance(value, list)
-                    and value
-                    and all(isinstance(alias, str) and alias.strip() for alias in value)
-                )
-                for value in values
-            ):
-                raise ValueError(
-                    f"Dataset case at line {line_number} has invalid {field}; "
-                    "use non-empty strings (or string-alias lists for required_facts)"
-                )
-        cases.append(item)
-    if not cases:
-        raise ValueError(f"Dataset is empty: {path}")
-    return cases
-
-
-def evaluation_execution_plan(cases: list[dict[str, Any]]) -> dict[str, Any]:
-    unanswerable_ids = [case["id"] for case in cases if case["answerability"] == "unanswerable"]
-    skipped = {
-        "source_absence_communication": [
-            case["id"] for case in cases if case["answerability"] != "unanswerable"
-        ]
-    }
-    applicable = {name: len(cases) - len(skipped.get(name, [])) for name in METRIC_NAMES}
-    return {
-        "case_count": len(cases),
-        "answerable_case_count": len(cases) - len(unanswerable_ids),
-        "unanswerable_case_count": len(unanswerable_ids),
-        "applicable_metric_executions": applicable,
-        "skipped_metrics_by_case": skipped,
-        "total_expected_metric_measure_calls": sum(applicable.values()),
-        "preflight_is_upper_bound": True,
-        "retrieval_context_dependent_metrics": ["faithfulness", "contextual_precision"],
-        "note": (
-            "Preflight count is an upper bound assuming retrieved contexts are available; "
-            "runtime counts may be lower when Faithfulness or Contextual Precision is not "
-            "applicable. Metric measure calls are not a count of provider requests."
-        ),
-    }
 
 
 def make_metrics(threshold: float, judge: GPTModel | None = None):
@@ -352,7 +267,11 @@ def evaluate_metrics(
         if isinstance(metric, CardinalityValidatedContextualPrecisionMetric):
             metric.set_expected_retrieval_context_count(len(test_case.retrieval_context or []))
         try:
-            metric.measure(test_case)
+            with metric_request_scope(
+                str(case_metadata.get("id")) if case_metadata.get("id") else None,
+                name,
+            ):
+                metric.measure(test_case)
             results[name] = {
                 "status": "completed",
                 "score": float(metric.score),
@@ -975,101 +894,115 @@ async def run_evaluation(base_url: str, dataset_path: Path, threshold: float) ->
     execution_plan = evaluation_execution_plan(cases)
     logger.info("evaluation execution plan: %s", json.dumps(execution_plan))
     digest = hashlib.sha256(dataset_path.read_bytes()).hexdigest()
-    if not settings.openrouter_api_key:
-        raise ValueError("OPENROUTER_API_KEY is required for DeepEval judge calls")
-    judge = GPTModel(
-        model=settings.openrouter_chat_model,
-        api_key=settings.openrouter_api_key,
-        base_url=settings.openrouter_base_url,
-    )
-    records: list[dict[str, Any]] = []
-    async with httpx.AsyncClient(base_url=base_url, timeout=180) as client:
-        for item in cases:
-            case_id = item["id"]
-            try:
-                response = await client.post(
-                    "/query",
-                    json={"question": item["input"]},
+    async with AsyncExitStack() as client_stack:
+        if not settings.openrouter_api_key:
+            raise ValueError("OPENROUTER_API_KEY is required for DeepEval judge calls")
+        recorder = JudgeUsageRecorder()
+        judge_http_client = client_stack.enter_context(
+            httpx.Client(event_hooks=recorder.sync_event_hooks())
+        )
+        judge_async_http_client = await client_stack.enter_async_context(
+            httpx.AsyncClient(event_hooks=recorder.async_event_hooks())
+        )
+        judge = GPTModel(
+            model=settings.openrouter_chat_model,
+            api_key=settings.openrouter_api_key,
+            base_url=settings.openrouter_base_url,
+            http_client=judge_http_client,
+            async_http_client=judge_async_http_client,
+        )
+        records: list[dict[str, Any]] = []
+        async with httpx.AsyncClient(base_url=base_url, timeout=180) as client:
+            for item in cases:
+                case_id = item["id"]
+                try:
+                    response = await client.post(
+                        "/query",
+                        json={"question": item["input"]},
+                    )
+                    response.raise_for_status()
+
+                    query_result = QueryResponse.model_validate(response.json())
+
+                except httpx.HTTPStatusError as exc:
+                    detail = exc.response.text[:500]
+
+                    raise EvaluationRequestError(
+                        f"Query failed for case '{case_id}': HTTP "
+                        f"{exc.response.status_code}: {detail}"
+                    ) from exc
+
+                except httpx.HTTPError as exc:
+                    raise EvaluationRequestError(
+                        f"Query failed for case '{case_id}': {type(exc).__name__}: {exc}"
+                    ) from exc
+
+                except (json.JSONDecodeError, ValidationError) as exc:
+                    raise EvaluationRequestError(
+                        f"Invalid query response for case '{case_id}': {type(exc).__name__}: {exc}"
+                    ) from exc
+
+                test_case = LLMTestCase(
+                    input=item["input"],
+                    actual_output=query_result.answer,
+                    expected_output=item["expected_output"],
+                    retrieval_context=[ctx.content for ctx in query_result.contexts],
+                    context=[item["expected_context"]],
+                    metadata={
+                        "answerability": item["answerability"],
+                        "expected_answer_polarity": item["expected_answer_polarity"],
+                    },
                 )
-                response.raise_for_status()
-
-                query_result = QueryResponse.model_validate(response.json())
-
-            except httpx.HTTPStatusError as exc:
-                detail = exc.response.text[:500]
-
-                raise EvaluationRequestError(
-                    f"Query failed for case '{case_id}': HTTP {exc.response.status_code}: {detail}"
-                ) from exc
-
-            except httpx.HTTPError as exc:
-                raise EvaluationRequestError(
-                    f"Query failed for case '{case_id}': {type(exc).__name__}: {exc}"
-                ) from exc
-
-            except (json.JSONDecodeError, ValidationError) as exc:
-                raise EvaluationRequestError(
-                    f"Invalid query response for case '{case_id}': {type(exc).__name__}: {exc}"
-                ) from exc
-
-            test_case = LLMTestCase(
-                input=item["input"],
-                actual_output=query_result.answer,
-                expected_output=item["expected_output"],
-                retrieval_context=[ctx.content for ctx in query_result.contexts],
-                context=[item["expected_context"]],
-                metadata={
-                    "answerability": item["answerability"],
-                    "expected_answer_polarity": item["expected_answer_polarity"],
-                },
-            )
-            metric_results = evaluate_metrics(test_case, threshold, judge, item)
-            answer_correctness_class = _classify_answer_correctness(metric_results, threshold)
-            grounding_status = _grounding_status(metric_results)
-            deterministic_validation = _deterministic_answer_validation(item, query_result.answer)
-            abstention_result = _abstention_summary(metric_results, item["answerability"])
-            retrieval_context = [ctx.content for ctx in query_result.contexts]
-            retrieval_coverage_case = _retrieval_coverage_summary(
-                [
+                metric_results = evaluate_metrics(test_case, threshold, judge, item)
+                answer_correctness_class = _classify_answer_correctness(metric_results, threshold)
+                grounding_status = _grounding_status(metric_results)
+                deterministic_validation = _deterministic_answer_validation(
+                    item, query_result.answer
+                )
+                abstention_result = _abstention_summary(metric_results, item["answerability"])
+                retrieval_context = [ctx.content for ctx in query_result.contexts]
+                retrieval_coverage_case = _retrieval_coverage_summary(
+                    [
+                        {
+                            "case_id": case_id,
+                            "answerability": item["answerability"],
+                            "retrieval_context": retrieval_context,
+                        }
+                    ]
+                )["cases"][0]
+                records.append(
                     {
                         "case_id": case_id,
+                        "category": item["category"],
                         "answerability": item["answerability"],
+                        "expected_answer_polarity": item["expected_answer_polarity"],
+                        "input": item["input"],
+                        "expected_output": item["expected_output"],
+                        "required_facts": item.get("required_facts", []),
+                        "forbidden_claims": item.get("forbidden_claims", []),
+                        "actual_output": query_result.answer,
+                        "expected_context": item["expected_context"],
                         "retrieval_context": retrieval_context,
+                        "actual_retrieval_context": [
+                            ctx.model_dump(mode="json") for ctx in query_result.contexts
+                        ],
+                        "retrieval_coverage": retrieval_coverage_case,
+                        "answer_correctness_class": answer_correctness_class,
+                        "grounding_status": grounding_status,
+                        "deterministic_answer_validation": deterministic_validation,
+                        "abstention_correctness": abstention_result,
+                        "metrics": metric_results,
+                        "metric_threshold": threshold,
+                        "latency_ms": {
+                            "retrieval": query_result.retrieval_latency_ms,
+                            "generation": query_result.generation_latency_ms,
+                            "total": query_result.total_latency_ms,
+                        },
+                        "usage": query_result.usage.model_dump(),
+                        "usage_fields_present": sorted(query_result.usage.model_fields_set),
                     }
-                ]
-            )["cases"][0]
-            records.append(
-                {
-                    "case_id": case_id,
-                    "category": item["category"],
-                    "answerability": item["answerability"],
-                    "expected_answer_polarity": item["expected_answer_polarity"],
-                    "input": item["input"],
-                    "expected_output": item["expected_output"],
-                    "required_facts": item.get("required_facts", []),
-                    "forbidden_claims": item.get("forbidden_claims", []),
-                    "actual_output": query_result.answer,
-                    "expected_context": item["expected_context"],
-                    "retrieval_context": retrieval_context,
-                    "actual_retrieval_context": [
-                        ctx.model_dump(mode="json") for ctx in query_result.contexts
-                    ],
-                    "retrieval_coverage": retrieval_coverage_case,
-                    "answer_correctness_class": answer_correctness_class,
-                    "grounding_status": grounding_status,
-                    "deterministic_answer_validation": deterministic_validation,
-                    "abstention_correctness": abstention_result,
-                    "metrics": metric_results,
-                    "metric_threshold": threshold,
-                    "latency_ms": {
-                        "retrieval": query_result.retrieval_latency_ms,
-                        "generation": query_result.generation_latency_ms,
-                        "total": query_result.total_latency_ms,
-                    },
-                    "usage": query_result.usage.model_dump(),
-                }
-            )
-            logger.info("evaluated case %s", case_id)
+                )
+                logger.info("evaluated case %s", case_id)
 
     means, metric_statuses, metric_thresholds_passed = _metric_summary(records)
     execution_plan = _finalize_execution_plan(execution_plan, records)
@@ -1089,7 +1022,94 @@ async def run_evaluation(base_url: str, dataset_path: Path, threshold: float) ->
         for key in ("prompt_tokens", "completion_tokens", "total_tokens", "embedding_tokens")
     }
     cost_values = [r["usage"].get("estimated_cost_usd") for r in records]
-    total_cost = None if any(value is None for value in cost_values) else sum(cost_values)
+    application_cost_values = [value for value in cost_values if value is not None]
+    application_cost_complete = len(application_cost_values) == len(cost_values)
+    application_estimated_cost = (
+        sum(application_cost_values) if application_cost_values else None
+    )
+    application_usage_complete = all(
+        set(r["usage_fields_present"])
+        >= {"prompt_tokens", "completion_tokens", "total_tokens", "embedding_tokens"}
+        for r in records
+    )
+    application_usage = {
+            "accounting_status": (
+                "query_response_usage_complete" if application_usage_complete else "partial"
+            ),
+            "query_response_usage_complete": application_usage_complete,
+            "provider_attempt_accounting_complete": False,
+            "usage_source": "successful_application_query_responses",
+        "case_count": len(records),
+        "missing_usage_case_ids": [
+            r["case_id"]
+            for r in records
+            if not set(r["usage_fields_present"])
+            >= {"prompt_tokens", "completion_tokens", "total_tokens", "embedding_tokens"}
+        ],
+        "token_totals": usage_totals,
+    }
+    judge_usage = recorder.summary(
+        requested_model=settings.openrouter_chat_model,
+        input_price_per_million=settings.model_input_usd_per_1m_tokens,
+        output_price_per_million=settings.model_output_usd_per_1m_tokens,
+    )
+    judge_estimated_cost = judge_usage["judge_estimated_cost_usd"]
+    judge_provider_cost = judge_usage["judge_provider_reported_cost_usd"]
+    judge_cost = (
+        judge_provider_cost
+        if judge_usage["provider_cost_status"] == "complete"
+        else judge_estimated_cost
+        if judge_usage["estimated_cost_status"] == "complete_estimate"
+        else None
+    )
+    judge_cost_source = (
+        "provider_reported"
+        if judge_usage["provider_cost_status"] == "complete"
+        else "configured_token_price_estimate"
+        if judge_usage["estimated_cost_status"] == "complete_estimate"
+        else "unavailable"
+    )
+    known_cost_components = [
+        value for value in (application_estimated_cost, judge_cost) if value is not None
+    ]
+    partial_total_cost = sum(known_cost_components) if known_cost_components else None
+    total_cost_complete = (
+        application_cost_complete
+        and application_estimated_cost is not None
+        and application_usage_complete
+        and application_usage["provider_attempt_accounting_complete"]
+        and judge_cost is not None
+    )
+    total_cost = partial_total_cost if total_cost_complete else None
+    cost_accounting_warnings = []
+    if not application_usage_complete:
+        cost_accounting_warnings.append(
+            "Application token usage is missing for one or more cases."
+        )
+    cost_accounting_warnings.append(
+        "Application provider retries or failed attempts are not visible in query response usage."
+    )
+    if not judge_usage["usage_complete"]:
+        cost_accounting_warnings.append(
+            "Judge token usage is incomplete; judge estimated cost may be unavailable."
+        )
+    if judge_usage["unattributed_attempt_count"]:
+        cost_accounting_warnings.append(
+            "One or more judge HTTP attempts could not be attributed to a case and metric."
+        )
+    if judge_usage["instrumentation_error_count"]:
+        cost_accounting_warnings.append(
+            "One or more judge usage instrumentation events could not be recorded."
+        )
+    if not application_cost_complete:
+        cost_accounting_warnings.append(
+            "Application estimated cost is incomplete because pricing or usage is unavailable."
+        )
+    if judge_cost is None:
+        cost_accounting_warnings.append(
+            "Judge cost is unavailable because usage/pricing is incomplete and no complete "
+            "provider-reported cost total was returned."
+        )
     model_configuration = {
         "provider": "openrouter",
         "base_url": settings.openrouter_base_url,
@@ -1135,6 +1155,29 @@ async def run_evaluation(base_url: str, dataset_path: Path, threshold: float) ->
         "regression_failures": [],
         "passed": metric_thresholds_passed,
         "latency_ms": latencies,
+        "application_usage": application_usage,
+        "judge_usage": judge_usage,
+        "application_estimated_cost_usd": application_estimated_cost,
+        "application_estimated_cost_status": (
+            "response_usage_estimate" if application_estimated_cost is not None else "unavailable"
+        ),
+        "judge_estimated_cost_usd": judge_estimated_cost,
+        "judge_estimated_cost_source": (
+            "configured_token_price_estimate"
+            if judge_estimated_cost is not None
+            else "unavailable"
+        ),
+        "judge_provider_reported_cost_usd": judge_provider_cost,
+        "judge_cost_source": judge_cost_source,
+        "total_estimated_cost_usd": partial_total_cost,
+        "estimated_cost_status": (
+            "complete"
+            if total_cost_complete
+            else "partial"
+            if partial_total_cost is not None
+            else "unavailable"
+        ),
+        "cost_accounting_warnings": cost_accounting_warnings,
         "token_usage": usage_totals,
         "estimated_cost_usd": total_cost,
         "evaluation_metadata": {
@@ -1142,8 +1185,9 @@ async def run_evaluation(base_url: str, dataset_path: Path, threshold: float) ->
             "metric_template_versions": METRIC_TEMPLATE_VERSIONS,
             "execution_plan": execution_plan,
             "deepeval_version": version("deepeval"),
-            "judge_token_usage": None,
-            "judge_estimated_cost_usd": None,
+        "judge_token_usage": judge_usage["token_totals"],
+        "judge_estimated_cost_usd": judge_estimated_cost,
+        "judge_accounting_status": judge_usage["accounting_status"],
             "judge_inconsistencies_requiring_adjudication": inconsistencies,
         },
         "cases": records,
