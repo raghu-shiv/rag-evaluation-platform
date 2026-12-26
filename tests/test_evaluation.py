@@ -896,6 +896,127 @@ def test_failed_metric_with_positive_reason_is_reported_for_adjudication():
     assert case["metrics"] == metrics_before
 
 
+@pytest.mark.parametrize(
+    ("case_id", "reason"),
+    [
+        (
+            "membership-fee",
+            "The actual output fails to provide a direct answer to the question about cost.",
+        ),
+        (
+            "work-party",
+            "The response does not provide a direct answer to the question about timing.",
+        ),
+        ("negative-direct-answer", "The response does not provide a direct answer."),
+        ("negative-direct-answer", "The response does not directly answer the question."),
+        ("negative-direct-answer", "The response doesn't provide a direct answer."),
+        ("negative-direct-answer", "The response fails to directly answer the question."),
+    ],
+)
+def test_failed_direct_answer_rationale_is_not_misread_as_positive(case_id, reason):
+    metric_result = {
+        "status": "completed",
+        "score": 0.2,
+        "passed": False,
+        "reason": reason,
+    }
+    case = {
+        "case_id": case_id,
+        "actual_output": "The supplied context does not provide enough information.",
+        "expected_output": "A direct answer from the handbook.",
+        "expected_answer_polarity": "not_applicable",
+        "expected_context": "A source passage with the answer.",
+        "retrieval_context": [],
+        "metrics": {"answer_relevancy": metric_result},
+    }
+
+    assert evaluation._rationale_describes_relevance(reason) is False
+    finding = evaluation._judge_inconsistencies([case], threshold=0.7)[0]
+
+    assert finding["category"] == "insufficient_evidence"
+    assert finding["evidence"] == ["available evidence does not establish a contradiction"]
+    assert finding["score"] == 0.2
+    assert finding["reason"] == reason
+    assert case["metrics"]["answer_relevancy"] == metric_result
+
+
+@pytest.mark.parametrize(
+    "reason",
+    [
+        "This is a clear and relevant answer to the question.",
+        "The response directly addresses the question.",
+        "The response directly answers the question.",
+        "The response provides a direct answer to the question.",
+        "This is a direct answer to the question.",
+    ],
+)
+def test_affirmative_relevance_rationale_still_triggers_adjudication(reason):
+    case = {
+        "case_id": "positive-direct-answer",
+        "actual_output": "The answer.",
+        "expected_output": "The answer.",
+        "expected_answer_polarity": "not_applicable",
+        "expected_context": "The source.",
+        "retrieval_context": ["The source."],
+        "metrics": {
+            "answer_relevancy": {
+                "status": "completed",
+                "score": 0.2,
+                "passed": False,
+                "reason": reason,
+            }
+        },
+    }
+
+    assert evaluation._rationale_describes_relevance(reason) is True
+    finding = evaluation._judge_inconsistencies([case], threshold=0.7)[0]
+    assert finding["category"] == "suspected_inconsistency"
+    assert finding["status"] == "requires_adjudication"
+
+
+def test_negative_direct_answer_rationale_keeps_metric_failure_blocking():
+    metric_results = {
+        name: {
+            "status": "completed",
+            "score": 0.8,
+            "passed": True,
+            "reason": "passed",
+        }
+        for name in evaluation.METRIC_NAMES
+    }
+    metric_results["answer_relevancy"] = {
+        "status": "completed",
+        "score": 0.2,
+        "passed": False,
+        "reason": "The actual output fails to provide a direct answer to the question.",
+    }
+    case = {
+        "case_id": "membership-fee",
+        "answerability": "answerable",
+        "expected_answer_polarity": "not_applicable",
+        "expected_output": "Annual membership costs $120 per plot.",
+        "actual_output": "The supplied context does not provide enough information.",
+        "expected_context": "Annual membership costs $120 per plot.",
+        "retrieval_context": ["Annual membership costs $120 per plot."],
+        "answer_correctness_class": "correct",
+        "deterministic_answer_validation": {"status": "not_applicable", "failures": []},
+        "abstention_correctness": {"status": "completed", "passed": True, "reason": {}},
+        "metric_threshold": 0.7,
+        "metrics": metric_results,
+    }
+
+    gate = evaluation._quality_gate([case], metric_thresholds_passed=False)
+
+    assert any(
+        failure["case_id"] == "membership-fee"
+        and failure["metric"] == "answer_relevancy"
+        and failure["score"] == 0.2
+        for failure in gate["metric_threshold_failures"]
+    )
+    assert gate["checks"]["metric_thresholds_passed"] is False
+    assert gate["passed"] is False
+
+
 def test_passing_correctness_with_not_incorrect_wording_is_not_flagged():
     correctness = {
         "status": "completed",

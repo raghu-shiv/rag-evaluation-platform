@@ -521,6 +521,34 @@ def _abstention_summary(metrics: dict[str, MetricResult], answerability: str) ->
     }
 
 
+def _rationale_describes_relevance(reason: str) -> bool:
+    """Recognize affirmative relevance statements, not bare phrase substrings."""
+    affirmative_phrases = (
+        "is a clear and relevant answer",
+        "provides a clear and relevant answer",
+        "provided a clear and relevant answer",
+        "gives a clear and relevant answer",
+        "is a relevant answer to the question",
+        "provides a relevant answer to the question",
+        "directly addresses the question",
+        "directly addressed the question",
+        "directly answers the question",
+        "provides a clear and direct answer",
+        "is a clear and direct answer",
+        "provides a direct answer to the question",
+        "provided a direct answer to the question",
+        "gives a direct answer to the question",
+        "gave a direct answer to the question",
+        "is a direct answer to the question",
+        "answers the question directly",
+    )
+    folded_reason = reason.casefold()
+    return any(
+        re.search(rf"\b{re.escape(phrase)}\b", folded_reason)
+        for phrase in affirmative_phrases
+    )
+
+
 def _judge_inconsistencies(cases: list[dict[str, Any]], threshold: float) -> list[dict[str, Any]]:
     """Classify failed metric evidence without treating answer overlap as proof."""
     findings: list[dict[str, Any]] = []
@@ -529,18 +557,6 @@ def _judge_inconsistencies(cases: list[dict[str, Any]], threshold: float) -> lis
         "irrelevant additional",
         "irrelevant information",
         "extraneous information",
-    )
-    positive_reason_patterns = (
-        "clear and relevant answer",
-        "a clear and relevant answer",
-        "relevant answer to the question",
-        "directly addresses the question",
-        "directly addressed the question",
-        "directly answers the question",
-        "clear and direct answer",
-        "direct answer to the question",
-        "answers the question directly",
-        "clearly and relevant answer",
     )
     contradiction_reason_patterns = (
         "contradicts the question",
@@ -581,9 +597,7 @@ def _judge_inconsistencies(cases: list[dict[str, Any]], threshold: float) -> lis
                 expected_polarity in {"affirmative", "negative"}
                 and observed_polarity == expected_polarity
             )
-            reason_describes_relevance = any(
-                phrase in reason for phrase in positive_reason_patterns
-            )
+            reason_describes_relevance = _rationale_describes_relevance(reason)
             reason_conflicts_with_polarity = (
                 metric_name == "answer_relevancy"
                 and polarity_matches
