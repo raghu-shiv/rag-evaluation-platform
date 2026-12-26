@@ -458,10 +458,9 @@ def _classify_answer_correctness(
         return "judge_error"
     reason = correctness["reason"].casefold()
     partial_cues = ("partially correct", "incomplete", "omits", "missing a material", "only some")
-    incorrect_cues = ("incorrect", "wrong", "contradicts", "opposite answer", "factually false")
     if any(cue in reason for cue in partial_cues):
         return "partially_correct"
-    if any(cue in reason for cue in incorrect_cues):
+    if _rationale_explicitly_identifies_error(reason):
         return "needs_adjudication" if correctness["passed"] else "incorrect"
     if correctness["score"] is not None and correctness["score"] >= threshold:
         return "correct" if correctness["passed"] else "judge_error"
@@ -469,6 +468,23 @@ def _classify_answer_correctness(
         return "incorrect"
     # A low nonzero score without a clear rationale is not safely classifiable.
     return "needs_adjudication"
+
+
+def _rationale_explicitly_identifies_error(reason: str) -> bool:
+    """Detect affirmative error claims while ignoring explicitly negated wording."""
+    negated_error = re.compile(
+        r"\b(?:not|never|does not|doesn't|is not|isn't|did not|didn't)\s+"
+        r"(?:(?:factually|actually|clearly|necessarily)\s+)*"
+        r"(?:incorrect|wrong|contradict\w*|opposite)\b"
+    )
+    unnegated_reason = negated_error.sub("", reason.casefold())
+    return bool(
+        re.search(
+            r"\b(?:incorrect|wrong|contradict\w*|factually false)\b|"
+            r"\bopposite of (?:the )?(?:expected answer|correct answer)\b",
+            unnegated_reason,
+        )
+    )
 
 
 def _grounding_status(metrics: dict[str, MetricResult]) -> str:
@@ -562,9 +578,8 @@ def _judge_inconsistencies(cases: list[dict[str, Any]], threshold: float) -> lis
                 or (score < threshold and result["passed"])
             )
             reason = result["reason"].casefold()
-            reason_conflicts_with_pass = result["passed"] and any(
-                phrase in reason
-                for phrase in ("incorrect", "factually wrong", "contradicts", "opposite answer")
+            reason_conflicts_with_pass = result["passed"] and (
+                _rationale_explicitly_identifies_error(reason)
             )
             if result["passed"] and not score_disagrees and not reason_conflicts_with_pass:
                 continue

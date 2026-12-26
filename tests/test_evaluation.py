@@ -851,6 +851,97 @@ def test_failed_metric_with_positive_reason_is_reported_for_adjudication():
     assert case["metrics"] == metrics_before
 
 
+def test_passing_correctness_with_not_incorrect_wording_is_not_flagged():
+    correctness = {
+        "status": "completed",
+        "score": 0.8,
+        "passed": True,
+        "reason": (
+            "The Actual Output accurately conveys the watering restrictions. It includes "
+            "additional wording that, while not incorrect, is unnecessary. The context "
+            "supports the information provided and confirms the correctness of the times."
+        ),
+    }
+    metrics = {"answer_correctness": correctness}
+    case = {
+        "case_id": "example-case",
+        "actual_output": "A supported answer with a harmless extra phrase.",
+        "expected_output": "The supported answer.",
+        "expected_context": "The source supports the answer.",
+        "retrieval_context": ["The source supports the answer."],
+        "expected_answer_polarity": "not_applicable",
+        "metrics": metrics,
+    }
+    before = json.loads(json.dumps(metrics))
+
+    assert evaluation._classify_answer_correctness(metrics, 0.7) == "correct"
+    assert evaluation._judge_inconsistencies([case], 0.7) == []
+    assert case["metrics"] == before
+
+
+@pytest.mark.parametrize(
+    "reason",
+    [
+        "The answer is explicitly incorrect.",
+        "The answer is wrong and contradicts the expected answer.",
+    ],
+)
+def test_passing_metric_with_explicit_wrong_rationale_remains_flagged(reason):
+    correctness = {"status": "completed", "score": 0.9, "passed": True, "reason": reason}
+    case = {
+        "case_id": "contradictory-judge",
+        "actual_output": "Actual answer.",
+        "expected_output": "Expected answer.",
+        "expected_context": "Expected evidence.",
+        "retrieval_context": ["Expected evidence."],
+        "expected_answer_polarity": "not_applicable",
+        "metrics": {"answer_correctness": correctness},
+    }
+    before = json.loads(json.dumps(case["metrics"]))
+
+    assert evaluation._classify_answer_correctness(case["metrics"], 0.7) == "needs_adjudication"
+    finding = evaluation._judge_inconsistencies([case], 0.7)[0]
+    assert finding["category"] == "suspected_inconsistency"
+    assert finding["status"] == "requires_adjudication"
+    assert case["metrics"] == before
+
+
+def test_failed_metric_with_correct_relevant_rationale_remains_flagged():
+    relevancy = {
+        "status": "completed",
+        "score": 0.2,
+        "passed": False,
+        "reason": "This is a clear and relevant answer, and it is correct.",
+    }
+    case = {
+        "case_id": "relevance-contradiction",
+        "actual_output": "A direct response.",
+        "expected_output": "A direct response.",
+        "expected_context": "Supporting evidence.",
+        "retrieval_context": ["Supporting evidence."],
+        "expected_answer_polarity": "not_applicable",
+        "metrics": {"answer_relevancy": relevancy},
+    }
+    before = json.loads(json.dumps(case["metrics"]))
+
+    finding = evaluation._judge_inconsistencies([case], 0.7)[0]
+    assert finding["category"] == "suspected_inconsistency"
+    assert finding["status"] == "requires_adjudication"
+    assert case["metrics"] == before
+
+
+def test_ambiguous_correctness_rationale_still_needs_adjudication():
+    metrics = {
+        "answer_correctness": {
+            "status": "completed",
+            "score": 0.4,
+            "passed": False,
+            "reason": "The response may not fully address all aspects of the request.",
+        }
+    }
+    assert evaluation._classify_answer_correctness(metrics, 0.7) == "needs_adjudication"
+
+
 def test_matching_negative_polarity_alone_does_not_flag_answer_relevancy_conflict():
     case = {
         "case_id": "negative-with-generic-rationale",
