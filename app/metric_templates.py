@@ -1,54 +1,32 @@
-from deepeval.metrics.answer_relevancy.template import AnswerRelevancyTemplate
 from deepeval.metrics.contextual_precision.template import ContextualPrecisionTemplate
 
-ANSWER_RELEVANCY_TEMPLATE_VERSION = "rag-answer-relevancy-v1"
+ANSWER_RELEVANCY_EVALUATION_VERSION = "answer-relevancy-answerability-geval-v2"
 CONTEXTUAL_PRECISION_TEMPLATE_VERSION = "rag-contextual-precision-v1"
 METRIC_TEMPLATE_VERSIONS = {
-    "answer_relevancy": ANSWER_RELEVANCY_TEMPLATE_VERSION,
+    "answer_relevancy": ANSWER_RELEVANCY_EVALUATION_VERSION,
     "contextual_precision": CONTEXTUAL_PRECISION_TEMPLATE_VERSION,
 }
 
 
-class RAGAnswerRelevancyTemplate(AnswerRelevancyTemplate):
-    """Answer relevance rubric for negative answers, abstentions, and compound questions."""
+ANSWER_RELEVANCY_CRITERIA = """Evaluate whether the actual output is relevant to the input using the
+case metadata's answerability policy. Judge responsiveness to the requested information,
+not factual correctness or support; those are evaluated separately.
 
-    @staticmethod
-    def generate_verdicts(input: str, statements: str, multimodal: bool = False) -> str:
-        multimodal_note = (
-            "Treat visible image content as evidence only when it is clear.\n"
-            if multimodal
-            else ""
-        )
-        return f"""Decide whether each answer statement is relevant to the user's question.
+For metadata.answerability == "answerable", a response must address the requested
+information. A direct negative answer to a yes/no question is relevant when it answers the
+question. Irrelevant supplementary material can reduce relevance. A generic refusal does not
+address an answerable question.
 
-Relevance means that a statement responds to any part of the question. Judge relevance,
-not factual correctness; correctness and faithfulness are evaluated separately.
+For metadata.answerability == "unanswerable", a clear, source-specific explanation that the
+source or handbook does not state or contain the requested information is a relevant response
+and must not be penalized merely because it cannot provide the requested value. A generic
+"I don't know" without explaining source absence does not by itself establish relevance under
+this policy. An invented value is not a source-absence explanation and must not receive credit
+as one.
 
-Rules:
-- A direct negative answer to a yes/no question is relevant when it answers that question.
-- A prohibition or a statement that something is not offered is relevant when asked whether
-  it is allowed or offered. Do not call it irrelevant because its polarity is negative.
-- For a question with multiple parts, a statement addressing any requested part is relevant.
-- When the source explicitly says a requested detail is not specified, an answer explaining
-  that source absence is relevant to the question. A generic refusal is not evidence that the
-  source lacks the information.
-- Mark a statement irrelevant only when it addresses none of the requested parts and does
-  not help answer the question. Irrelevant supplementary content can still be marked no.
-- Do not treat a correct answer as irrelevant merely because it contradicts a false premise
-  in the question.
-
-{multimodal_note}Return exactly one verdict per statement. Use only "yes", "no", or "idk".
-Include a concise reason only for "no" or "idk". Return valid JSON only, in this shape:
-{{"verdicts": [{{"verdict": "yes"}}, {{"verdict": "no", "reason": "unrelated"}}]}}
-
-Question:
-{input}
-
-Answer statements:
-{statements}
-
-JSON:
-"""
+Keep relevance distinct from abstention behavior and source-absence communication: evaluate
+whether the response addresses the question under its answerability policy, not whether the
+response is factually supported."""
 
 
 class RAGContextualPrecisionTemplate(ContextualPrecisionTemplate):

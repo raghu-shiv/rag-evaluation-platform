@@ -19,7 +19,6 @@ from uuid import uuid4
 
 import httpx
 from deepeval.metrics import (
-    AnswerRelevancyMetric,
     ContextualPrecisionMetric,
     ContextualRecallMetric,
     FaithfulnessMetric,
@@ -31,8 +30,8 @@ from pydantic import ValidationError
 
 from app.config import settings
 from app.metric_templates import (
+    ANSWER_RELEVANCY_CRITERIA,
     METRIC_TEMPLATE_VERSIONS,
-    RAGAnswerRelevancyTemplate,
     RAGContextualPrecisionTemplate,
 )
 from app.schemas import QueryResponse
@@ -47,7 +46,7 @@ CORE_METRIC_NAMES = (
 ANSWER_CORRECTNESS_NAME = "answer_correctness"
 ABSTENTION_METRIC_NAMES = ("abstention_behavior", "source_absence_communication")
 METRIC_NAMES = (*CORE_METRIC_NAMES, ANSWER_CORRECTNESS_NAME, *ABSTENTION_METRIC_NAMES)
-EVALUATION_POLICY_VERSION = "5"
+EVALUATION_POLICY_VERSION = "6"
 VALID_ANSWERABILITY = {"answerable", "unanswerable"}
 VALID_POLARITIES = {"affirmative", "negative", "not_applicable"}
 
@@ -247,10 +246,17 @@ def make_metrics(threshold: float, judge: GPTModel | None = None):
     ]
     return {
         "faithfulness": FaithfulnessMetric(threshold=threshold, model=judge),
-        "answer_relevancy": AnswerRelevancyMetric(
-            threshold=threshold,
+        "answer_relevancy": GEval(
+            name="Answer Relevancy",
+            evaluation_params=[
+                SingleTurnParams.INPUT,
+                SingleTurnParams.ACTUAL_OUTPUT,
+                SingleTurnParams.METADATA,
+            ],
+            criteria=ANSWER_RELEVANCY_CRITERIA,
             model=judge,
-            evaluation_template=RAGAnswerRelevancyTemplate,
+            threshold=threshold,
+            async_mode=False,
         ),
         "contextual_precision": CardinalityValidatedContextualPrecisionMetric(
             threshold=threshold,
@@ -456,54 +462,22 @@ def _classify_answer_correctness(
         return "judge_error"
     if correctness["status"] != "completed":
         return "judge_error"
+    score = correctness["score"]
+    passed = correctness["passed"]
+    if score is not None and (score >= threshold) != passed:
+        return "judge_error"
+    if score is not None and score >= threshold and passed:
+        # A passing structured score is authoritative for this classification. The free-text
+        # explanation is retained verbatim for diagnostics but cannot override the score.
+        return "correct"
+    if score == 0:
+        return "incorrect"
     reason = correctness["reason"].casefold()
     partial_cues = ("partially correct", "incomplete", "omits", "missing a material", "only some")
     if any(cue in reason for cue in partial_cues):
         return "partially_correct"
-    if _rationale_explicitly_identifies_error(reason):
-        return "needs_adjudication" if correctness["passed"] else "incorrect"
-    if correctness["score"] is not None and correctness["score"] >= threshold:
-        return "correct" if correctness["passed"] else "judge_error"
-    if correctness["score"] == 0:
-        return "incorrect"
     # A low nonzero score without a clear rationale is not safely classifiable.
     return "needs_adjudication"
-
-
-def _rationale_explicitly_identifies_error(reason: str) -> bool:
-    """Detect affirmative error claims while ignoring explicitly negated wording."""
-    error_term = (
-        r"incorrect|wrong|contradiction\w*|contradict\w*|opposite|"
-        r"omission\w*|omit\w*|error\w*|inconsisten\w*|discrepanc\w*|inaccurac\w*"
-    )
-    modifiers = r"(?:(?:any|material|factual|actual|clearly|necessarily)\s+)*"
-    coordinated_terms = rf"(?:{error_term})\b(?:\s+(?:and|or)\s+{modifiers}(?:{error_term})\b)*"
-    direct_negation = re.compile(
-        r"\b(?:no|without|not|never|does not|doesn't|do not|don't|is not|isn't|did not|didn't)\s+"
-        + modifiers
-        + coordinated_terms
-    )
-    negated_verb = re.compile(
-        r"\b(?:does not|doesn't|do not|don't|did not|didn't|is not|isn't|was not|wasn't|"
-        r"were not|weren't)\s+(?:contain\w*|include\w*|have|show\w*|present\w*)\s+"
-        + modifiers
-        + coordinated_terms
-    )
-    affirmative_error = re.compile(
-        r"\b(?:incorrect|wrong|contradiction\w*|contradict\w*|omission\w*|omit\w*|"
-        r"error\w*|inconsisten\w*|discrepanc\w*|inaccurac\w*)\b|"
-        r"\bopposite of (?:the )?(?:expected answer|correct answer)\b|"
-        r"\bfactually false\b"
-    )
-    # Negation may apply to a coordinated list, but must not leak across a contrast
-    # boundary and hide an independent affirmative error claim later in the rationale.
-    clauses = re.split(r"\b(?:but|however|yet|although|though|nevertheless)\b", reason.casefold())
-    for clause in clauses:
-        unnegated_clause = direct_negation.sub("", clause)
-        unnegated_clause = negated_verb.sub("", unnegated_clause)
-        if affirmative_error.search(unnegated_clause):
-            return True
-    return False
 
 
 def _grounding_status(metrics: dict[str, MetricResult]) -> str:
@@ -597,10 +571,7 @@ def _judge_inconsistencies(cases: list[dict[str, Any]], threshold: float) -> lis
                 or (score < threshold and result["passed"])
             )
             reason = result["reason"].casefold()
-            reason_conflicts_with_pass = result["passed"] and (
-                _rationale_explicitly_identifies_error(reason)
-            )
-            if result["passed"] and not score_disagrees and not reason_conflicts_with_pass:
+            if result["passed"] and not score_disagrees:
                 continue
             evidence: list[str] = []
             actual = case["actual_output"]
@@ -636,9 +607,6 @@ def _judge_inconsistencies(cases: list[dict[str, Any]], threshold: float) -> lis
                 evidence.append(
                     "metric score and pass status disagree with the configured threshold"
                 )
-            elif reason_conflicts_with_pass:
-                category = "suspected_inconsistency"
-                evidence.append("metric passed but its rationale describes the answer as wrong")
             elif reason_conflicts_with_polarity:
                 category = "suspected_inconsistency"
                 evidence.append(

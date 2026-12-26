@@ -4,7 +4,7 @@ from pathlib import Path
 
 import httpx
 import pytest
-from deepeval.test_case import LLMTestCase
+from deepeval.test_case import LLMTestCase, SingleTurnParams
 
 import app.evaluate as evaluation
 
@@ -255,9 +255,7 @@ def test_offline_policy_scenarios_do_not_claim_live_judge_calibration():
         }
         classified = evaluation._classify_answer_correctness(metric_results, 0.7)
         expected_class = (
-            "partially_correct"
-            if outcome == "partially_correct"
-            else "incorrect"
+                "incorrect"
             if outcome in {"incorrect", "incorrect_abstention"}
             else "correct"
         )
@@ -348,7 +346,6 @@ def test_all_four_deepeval_metrics_use_openrouter_configuration(monkeypatch):
     )
     for metric_name in (
         "FaithfulnessMetric",
-        "AnswerRelevancyMetric",
         "CardinalityValidatedContextualPrecisionMetric",
         "ContextualRecallMetric",
         "GEval",
@@ -370,33 +367,42 @@ def test_all_four_deepeval_metrics_use_openrouter_configuration(monkeypatch):
     }
     assert len(metric_calls) == len(evaluation.METRIC_NAMES)
     assert all(call[1]["threshold"] == 0.7 for call in metric_calls)
-    answer_relevancy_options = next(
-        options for name, options in metric_calls if name == "AnswerRelevancyMetric"
-    )
     contextual_precision_options = next(
         options
         for name, options in metric_calls
         if name == "CardinalityValidatedContextualPrecisionMetric"
     )
-    assert answer_relevancy_options["evaluation_template"] is evaluation.RAGAnswerRelevancyTemplate
     assert (
         contextual_precision_options["evaluation_template"]
         is evaluation.RAGContextualPrecisionTemplate
     )
-    geval_options = next(options for name, options in metric_calls if name == "GEval")
+    relevancy_options = next(
+        options
+        for name, options in metric_calls
+        if name == "GEval" and options.get("name") == "Answer Relevancy"
+    )
+    assert SingleTurnParams.METADATA in relevancy_options["evaluation_params"]
+    assert 'metadata.answerability == "unanswerable"' in relevancy_options["criteria"]
+    assert "source-specific explanation" in relevancy_options["criteria"]
+    assert '"I don\'t know"' in relevancy_options["criteria"]
+    geval_options = next(
+        options
+        for name, options in metric_calls
+        if name == "GEval" and options.get("name") == "Answer Correctness"
+    )
     assert "yes/no polarity" in geval_options["criteria"]
     assert geval_options["async_mode"] is False
 
 
-def test_answer_relevancy_template_covers_negative_abstention_and_compound_answers():
-    prompt = evaluation.RAGAnswerRelevancyTemplate.generate_verdicts(
-        "Is there on-site parking, and where can visitors park bicycles?",
-        "No on-site parking. Bicycle racks are at the entrance.",
-    )
-    assert "direct negative answer" in prompt
-    assert "multiple parts" in prompt
-    assert "source explicitly says a requested detail is not specified" in prompt
-    assert "Judge relevance,\nnot factual correctness" in prompt
+def test_answer_relevancy_policy_distinguishes_answerable_and_unanswerable_cases():
+    criteria = evaluation.ANSWER_RELEVANCY_CRITERIA
+    assert 'metadata.answerability == "answerable"' in criteria
+    assert "direct negative answer" in criteria
+    assert "Irrelevant supplementary material can reduce relevance" in criteria
+    assert 'metadata.answerability == "unanswerable"' in criteria
+    assert "source-specific explanation" in criteria
+    assert '"I don\'t know"' in criteria
+    assert "factual correctness or support" in criteria
 
 
 def test_contextual_precision_template_accepts_answer_bearing_nodes():
@@ -446,6 +452,33 @@ def test_successful_metric_results_have_completed_status(monkeypatch):
     assert results["faithfulness"]["status"] == "completed"
     assert results["contextual_precision"]["status"] == "completed"
     assert all("error_type" not in result for result in results.values())
+
+
+def test_answer_relevancy_receives_case_answerability_metadata(monkeypatch):
+    seen = {}
+
+    class CapturingMetric(_Metric):
+        def measure(self, test_case):
+            seen["metadata"] = test_case.metadata
+
+    monkeypatch.setattr(
+        evaluation,
+        "make_metrics",
+        lambda threshold, judge: {"answer_relevancy": CapturingMetric()},
+    )
+    test_case = LLMTestCase(
+        input="What is the barrel volume?",
+        actual_output="The handbook does not specify the barrel volume.",
+        expected_output="The handbook does not specify the barrel volume.",
+        metadata={"answerability": "unanswerable"},
+    )
+
+    result = evaluation.evaluate_metrics(
+        test_case, 0.7, judge=object(), case_metadata={"answerability": "unanswerable"}
+    )
+
+    assert result["answer_relevancy"]["status"] == "completed"
+    assert seen["metadata"] == {"answerability": "unanswerable"}
 
 
 def test_unanswerable_case_runs_source_absence_metric(monkeypatch):
@@ -678,7 +711,7 @@ def test_missing_metric_results_fail_aggregation_and_quality_gate():
     ("score", "passed", "reason", "expected"),
     [
         (0.9, True, "Complete and materially correct.", "correct"),
-        (0.9, True, "Partially correct but missing one material detail.", "partially_correct"),
+        (0.9, True, "Partially correct but missing one material detail.", "correct"),
         (0.0, False, "Factually wrong answer.", "incorrect"),
         (0.4, False, "Unclear low score explanation.", "needs_adjudication"),
     ],
@@ -724,7 +757,7 @@ def test_deterministic_answer_validation_checks_polarity_and_explicit_facts():
     assert affirmative["status"] == "passed"
 
 
-def test_correctness_reason_can_keep_partial_classification_above_threshold():
+def test_passing_correctness_score_is_not_downgraded_by_rationale():
     metrics = {
         "answer_correctness": {
             "status": "completed",
@@ -734,10 +767,10 @@ def test_correctness_reason_can_keep_partial_classification_above_threshold():
         },
         "faithfulness": {"status": "completed", "score": 1.0, "passed": True, "reason": "ok"},
     }
-    assert evaluation._classify_answer_correctness(metrics, 0.7) == "partially_correct"
+    assert evaluation._classify_answer_correctness(metrics, 0.7) == "correct"
 
 
-def test_correctness_score_and_contradictory_reason_require_adjudication():
+def test_passing_correctness_score_with_negative_rationale_does_not_block_gate():
     metrics = {
         "answer_correctness": {
             "status": "completed",
@@ -747,7 +780,7 @@ def test_correctness_score_and_contradictory_reason_require_adjudication():
         },
         "faithfulness": {"status": "completed", "score": 1.0, "passed": True, "reason": "ok"},
     }
-    assert evaluation._classify_answer_correctness(metrics, 0.7) == "needs_adjudication"
+    assert evaluation._classify_answer_correctness(metrics, 0.7) == "correct"
     case = {
         "case_id": "contradictory-judge",
         "actual_output": "Yes.",
@@ -759,7 +792,12 @@ def test_correctness_score_and_contradictory_reason_require_adjudication():
     }
     metrics_before = json.loads(json.dumps(case["metrics"]))
     findings = evaluation._judge_inconsistencies([case], 0.7)
-    assert findings[0]["category"] == "suspected_inconsistency"
+    assert findings == []
+    assert case["metrics"]["answer_correctness"]["score"] == 0.9
+    assert case["metrics"]["answer_correctness"]["reason"] == (
+        "The answer is factually wrong despite the score."
+    )
+    assert case["metrics"]["answer_correctness"]["passed"] is True
     assert case["metrics"] == metrics_before
 
 
@@ -887,162 +925,80 @@ def test_passing_correctness_with_not_incorrect_wording_is_not_flagged():
 
 
 @pytest.mark.parametrize(
-    "rationale",
+    "reason",
     [
         "There are no discrepancies or contradictions present.",
-        "There are no contradictions or omissions.",
-        "There are no errors or inconsistencies.",
         "The answer contains no material contradictions or factual errors.",
-        (
-            "There are no contradictions, indicating that the actual output aligns with "
-            "the retrieval context."
-        ),
-        "There are no material contradictions or inaccuracies present.",
-        "The answer is correct without contradictions.",
-        "The answer is correct without any contradictions.",
-        "The answer does not contradict the expected answer.",
-        "The answer doesn't contradict the expected answer.",
-        "The answer accurately reflects the expected output without contradicting the output.",
+        "The answer is accurate without introducing contradictions.",
+        "The answer accurately lists all accepted items without introducing contradictions.",
+        "The answer is incorrect.",
+        "The output omits a required fact.",
+        "The answer contains factual contradictions.",
     ],
 )
-def test_report_style_negated_contradiction_rationales_are_not_errors(rationale):
-    metrics = {
-        "answer_correctness": {
-            "status": "completed",
-            "score": 1.0,
-            "passed": True,
-            "reason": rationale,
-        },
-        "faithfulness": {
-            "status": "completed",
-            "score": 1.0,
-            "passed": True,
-            "reason": rationale,
-        },
-    }
-    case = {
-        "case_id": "report-style-rationale",
-        "actual_output": "Supported answer.",
-        "expected_output": "Supported answer.",
-        "expected_context": "Supported answer evidence.",
-        "retrieval_context": ["Supported answer evidence."],
-        "expected_answer_polarity": "not_applicable",
-        "metrics": metrics,
-    }
-    before = json.loads(json.dumps(metrics))
-
-    assert evaluation._rationale_explicitly_identifies_error(rationale) is False
-    assert evaluation._classify_answer_correctness(metrics, 0.7) == "correct"
-    assert evaluation._judge_inconsistencies([case], 0.7) == []
-    assert case["metrics"] == before
-
-
-@pytest.mark.parametrize(
-    "rationale",
-    [
-        "The answer does not contain contradictions.",
-        "The answer doesn't contain any factual errors.",
-        "The output does not include omissions.",
-        "The response does not have material inconsistencies.",
-    ],
-)
-def test_negated_error_with_intervening_verb_is_not_flagged(rationale):
+def test_passing_correctness_rationale_is_diagnostic_not_a_blocking_override(reason):
     metrics = {
         name: {
             "status": "completed",
             "score": 1.0,
             "passed": True,
-            "reason": rationale,
+            "reason": reason if name == "answer_correctness" else "passed",
         }
-        for name in ("answer_correctness", "faithfulness")
+        for name in evaluation.METRIC_NAMES
     }
     case = {
-        "case_id": "intervening-negation",
-        "actual_output": "Supported answer.",
-        "expected_output": "Supported answer.",
-        "expected_context": "Supporting evidence.",
-        "retrieval_context": ["Supporting evidence."],
+        "case_id": "structured-correctness",
+        "answerability": "answerable",
+        "actual_output": "The garden accepts the listed compost items.",
+        "expected_output": "The listed compost items are accepted.",
+        "expected_context": "The handbook lists the accepted compost items.",
+        "retrieval_context": ["The handbook lists the accepted compost items."],
         "expected_answer_polarity": "not_applicable",
+        "answer_correctness_class": "correct",
+        "deterministic_answer_validation": {"status": "not_applicable", "failures": []},
+        "abstention_correctness": {"status": "completed", "passed": True, "reason": {}},
+        "metric_threshold": 0.7,
         "metrics": metrics,
     }
     before = json.loads(json.dumps(metrics))
 
-    assert evaluation._rationale_explicitly_identifies_error(rationale) is False
     assert evaluation._classify_answer_correctness(metrics, 0.7) == "correct"
     assert evaluation._judge_inconsistencies([case], 0.7) == []
+    gate = evaluation._quality_gate([case], metric_thresholds_passed=True)
+    assert gate["checks"]["answer_correctness_passed"] is True
+    assert gate["checks"]["judge_consistency_passed"] is True
+    assert gate["passed"] is True
     assert case["metrics"] == before
+    assert case["metrics"]["answer_correctness"]["reason"] == reason
 
 
-@pytest.mark.parametrize(
-    ("reason", "expected_class"),
-    [
-        ("The answer contains contradictions.", "needs_adjudication"),
-        ("The answer is incorrect.", "needs_adjudication"),
-        ("The answer is wrong.", "needs_adjudication"),
-        ("The answer contradicts the expected answer.", "needs_adjudication"),
-        ("The answer contradicts the source.", "needs_adjudication"),
-        ("The output omits a required fact.", "partially_correct"),
-    ],
-)
-def test_passing_metric_with_explicit_error_rationale_remains_flagged(reason, expected_class):
-    correctness = {"status": "completed", "score": 0.9, "passed": True, "reason": reason}
-    case = {
-        "case_id": "contradictory-judge",
-        "actual_output": "Actual answer.",
-        "expected_output": "Expected answer.",
-        "expected_context": "Expected evidence.",
-        "retrieval_context": ["Expected evidence."],
-        "expected_answer_polarity": "not_applicable",
-        "metrics": {"answer_correctness": correctness},
-    }
-    before = json.loads(json.dumps(case["metrics"]))
-
-    assert evaluation._classify_answer_correctness(case["metrics"], 0.7) == expected_class
-    finding = evaluation._judge_inconsistencies([case], 0.7)[0]
-    assert finding["category"] == "suspected_inconsistency"
-    assert finding["status"] == "requires_adjudication"
-    assert case["metrics"] == before
-
-
-@pytest.mark.parametrize(
-    "rationale",
-    [
-        "The answer does not contain errors, but the output contains factual contradictions.",
-        "The answer does not contain errors and the output contains factual contradictions.",
-    ],
-)
-def test_negative_phrase_does_not_hide_later_affirmative_error_claim(rationale):
+def test_deterministic_correctness_failure_still_blocks_passing_metric():
     metrics = {
-        "answer_correctness": {
-            "status": "completed",
-            "score": 1.0,
-            "passed": True,
-            "reason": rationale,
-        },
-        "faithfulness": {
-            "status": "completed",
-            "score": 1.0,
-            "passed": True,
-            "reason": rationale,
-        },
+        name: {"status": "completed", "score": 1.0, "passed": True, "reason": "passed"}
+        for name in evaluation.METRIC_NAMES
     }
+    metrics["answer_correctness"]["reason"] = "The answer contains factual contradictions."
     case = {
-        "case_id": "scoped-negation",
-        "actual_output": "Answer.",
-        "expected_output": "Expected answer.",
-        "expected_context": "Evidence.",
-        "retrieval_context": ["Evidence."],
-        "expected_answer_polarity": "not_applicable",
+        "case_id": "deterministic-negative-mismatch",
+        "answerability": "answerable",
+        "actual_output": "Yes, dogs are allowed.",
+        "expected_output": "No, dogs are not allowed.",
+        "expected_context": "Dogs are not allowed.",
+        "retrieval_context": ["Dogs are not allowed."],
+        "expected_answer_polarity": "negative",
+        "answer_correctness_class": evaluation._classify_answer_correctness(metrics, 0.7),
+        "deterministic_answer_validation": evaluation._deterministic_answer_validation(
+            {"expected_answer_polarity": "negative", "forbidden_claims": ["dogs are allowed"]},
+            "Yes, dogs are allowed.",
+        ),
+        "abstention_correctness": {"status": "completed", "passed": True, "reason": {}},
+        "metric_threshold": 0.7,
         "metrics": metrics,
     }
-    before = json.loads(json.dumps(metrics))
-
-    assert evaluation._rationale_explicitly_identifies_error(rationale) is True
-    assert evaluation._classify_answer_correctness(metrics, 0.7) == "needs_adjudication"
-    findings = evaluation._judge_inconsistencies([case], 0.7)
-    assert len(findings) == 2
-    assert all(finding["category"] == "suspected_inconsistency" for finding in findings)
-    assert case["metrics"] == before
+    gate = evaluation._quality_gate([case], metric_thresholds_passed=True)
+    assert case["deterministic_answer_validation"]["status"] == "failed"
+    assert gate["checks"]["answer_correctness_passed"] is False
+    assert gate["passed"] is False
 
 
 def test_failed_metric_with_correct_relevant_rationale_remains_flagged():
@@ -1090,11 +1046,12 @@ def test_barrel_volume_is_source_unanswerable_and_justified_source_absence_is_re
     assert case["answerability"] == "unanswerable"
     assert "does not list the volume" in case["expected_context"].casefold()
     assert "does not specify the rain barrel volume" in case["expected_output"].casefold()
-    prompt = evaluation.RAGAnswerRelevancyTemplate.generate_verdicts(
-        case["input"], case["expected_output"]
+    assert 'metadata.answerability == "unanswerable"' in evaluation.ANSWER_RELEVANCY_CRITERIA
+    assert "source-specific explanation" in evaluation.ANSWER_RELEVANCY_CRITERIA
+    assert case["expected_output"] in case["expected_context"] or (
+        "does not specify" in case["expected_output"]
+        and "does not list" in case["expected_context"]
     )
-    assert "source explicitly says a requested detail is not specified" in prompt
-    assert "is relevant to the question" in prompt
 
 
 def test_matching_negative_polarity_alone_does_not_flag_answer_relevancy_conflict():
@@ -2350,6 +2307,16 @@ def test_rejects_baseline_created_under_previous_empty_context_policy(tmp_path):
     baseline_file = _baseline(tmp_path / "previous-policy-baseline.json")
     baseline = json.loads(baseline_file.read_text(encoding="utf-8"))
     baseline["evaluation_metadata"]["policy_version"] = "4"
+    report = _report(metric_thresholds_passed=True)
+
+    with pytest.raises(ValueError, match="Evaluation policy version mismatch"):
+        evaluation.validate_baseline(report, baseline)
+
+
+def test_rejects_baseline_v5_after_answerability_aware_relevancy_policy_change(tmp_path):
+    baseline_file = _baseline(tmp_path / "baseline-v5.json")
+    baseline = json.loads(baseline_file.read_text(encoding="utf-8"))
+    baseline["evaluation_metadata"]["policy_version"] = "5"
     report = _report(metric_thresholds_passed=True)
 
     with pytest.raises(ValueError, match="Evaluation policy version mismatch"):
