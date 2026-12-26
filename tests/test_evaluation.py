@@ -171,6 +171,13 @@ def test_dataset_scope_and_required_facts_match_revised_questions():
                 evaluation._contains_fact(case["expected_context"], item) for item in alternatives
             )
 
+    missed_fee = by_id["missed-fee"]
+    assert missed_fee["input"] == "What is the fee for each missing volunteer hour?"
+    assert "year end" not in missed_fee["expected_output"].casefold()
+    assert "year end" in missed_fee["expected_context"].casefold()
+    assert missed_fee["answerability"] == "answerable"
+    assert missed_fee["expected_answer_polarity"] == "not_applicable"
+
     assert by_id["barrel-volume"]["answerability"] == "unanswerable"
     assert by_id["synthetic-chemical"]["expected_answer_polarity"] == "negative"
     assert by_id["parking"]["expected_answer_polarity"] == "negative"
@@ -880,10 +887,58 @@ def test_passing_correctness_with_not_incorrect_wording_is_not_flagged():
 
 
 @pytest.mark.parametrize(
+    "rationale",
+    [
+        (
+            "There are no contradictions, indicating that the actual output aligns with "
+            "the retrieval context."
+        ),
+        "There are no material contradictions or inaccuracies present.",
+        "The answer is correct without contradictions.",
+        "The answer is correct without any contradictions.",
+        "The answer does not contradict the expected answer.",
+        "The answer doesn't contradict the expected answer.",
+        "The answer accurately reflects the expected output without contradicting the output.",
+    ],
+)
+def test_report_style_negated_contradiction_rationales_are_not_errors(rationale):
+    metrics = {
+        "answer_correctness": {
+            "status": "completed",
+            "score": 1.0,
+            "passed": True,
+            "reason": rationale,
+        },
+        "faithfulness": {
+            "status": "completed",
+            "score": 1.0,
+            "passed": True,
+            "reason": rationale,
+        },
+    }
+    case = {
+        "case_id": "report-style-rationale",
+        "actual_output": "Supported answer.",
+        "expected_output": "Supported answer.",
+        "expected_context": "Supported answer evidence.",
+        "retrieval_context": ["Supported answer evidence."],
+        "expected_answer_polarity": "not_applicable",
+        "metrics": metrics,
+    }
+    before = json.loads(json.dumps(metrics))
+
+    assert evaluation._rationale_explicitly_identifies_error(rationale) is False
+    assert evaluation._classify_answer_correctness(metrics, 0.7) == "correct"
+    assert evaluation._judge_inconsistencies([case], 0.7) == []
+    assert case["metrics"] == before
+
+
+@pytest.mark.parametrize(
     "reason",
     [
         "The answer is explicitly incorrect.",
         "The answer is wrong and contradicts the expected answer.",
+        "The answer contradicts the expected answer.",
     ],
 )
 def test_passing_metric_with_explicit_wrong_rationale_remains_flagged(reason):
@@ -940,6 +995,22 @@ def test_ambiguous_correctness_rationale_still_needs_adjudication():
         }
     }
     assert evaluation._classify_answer_correctness(metrics, 0.7) == "needs_adjudication"
+
+
+def test_barrel_volume_is_source_unanswerable_and_justified_source_absence_is_relevant():
+    case = next(
+        item
+        for item in evaluation.load_dataset(Path("data/evaluation_cases.jsonl"))
+        if item["id"] == "barrel-volume"
+    )
+    assert case["answerability"] == "unanswerable"
+    assert "does not list the volume" in case["expected_context"].casefold()
+    assert "does not specify the rain barrel volume" in case["expected_output"].casefold()
+    prompt = evaluation.RAGAnswerRelevancyTemplate.generate_verdicts(
+        case["input"], case["expected_output"]
+    )
+    assert "source explicitly says a requested detail is not specified" in prompt
+    assert "is relevant to the question" in prompt
 
 
 def test_matching_negative_polarity_alone_does_not_flag_answer_relevancy_conflict():

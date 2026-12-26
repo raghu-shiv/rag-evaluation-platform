@@ -473,9 +473,9 @@ def _classify_answer_correctness(
 def _rationale_explicitly_identifies_error(reason: str) -> bool:
     """Detect affirmative error claims while ignoring explicitly negated wording."""
     negated_error = re.compile(
-        r"\b(?:not|never|does not|doesn't|is not|isn't|did not|didn't)\s+"
-        r"(?:(?:factually|actually|clearly|necessarily)\s+)*"
-        r"(?:incorrect|wrong|contradict\w*|opposite)\b"
+        r"\b(?:no|without|not|never|does not|doesn't|do not|don't|is not|isn't|did not|didn't)\s+"
+        r"(?:(?:any|material|factually|actually|clearly|necessarily)\s+)*"
+        r"(?:incorrect|wrong|contradiction\w*|contradict\w*|opposite)\b"
     )
     unnegated_reason = negated_error.sub("", reason.casefold())
     return bool(
