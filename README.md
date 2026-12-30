@@ -1,18 +1,76 @@
 # RAG Evaluation Platform
 
-A locally runnable retrieval augmented generation service with PostgreSQL 16, pgvector, asynchronous FastAPI/SQLAlchemy, OpenRouter embeddings and generation, and DeepEval quality and regression reports. Evaluation calls the live HTTP API and uses the configured DeepEval judge. Ordinary tests mock external model calls and do not need an API key.
+A locally runnable retrieval-augmented generation (RAG) service with PostgreSQL 16, pgvector, asynchronous FastAPI/SQLAlchemy, OpenRouter embeddings and generation, and DeepEval quality and regression reports. Evaluation calls the live HTTP API and uses the configured DeepEval judge. Ordinary tests mock external model calls and do not need an API key.
 
 ## Architecture
 
-`POST /documents` extracts PDF, TXT, or Markdown text, chunks it, requests embeddings, and stores source documents and vectors in PostgreSQL. `POST /query` embeds a question, ranks chunks by pgvector cosine distance using an HNSW index that supports incremental ingestion, prompts the configured chat model with the selected contexts, and returns the answer, contexts, latency, token counts, and optional estimated cost. The `app/evaluate.py` runner sends every JSONL evaluation case through that API and uses DeepEval's Faithfulness, Answer Relevancy, Contextual Precision, and Contextual Recall metrics against the real response.
+The platform has two connected workflows:
 
-```text
-PDF/TXT/MD -> extraction/chunking -> OpenRouter embeddings -> PostgreSQL + pgvector
-                                                            |
-question -> embedding -> cosine top-k retrieval ------------+
-                                                            v
-            OpenRouter answer <- contexts <- API response -> DeepEval report
+1. **RAG application:** documents are ingested and indexed. A question is embedded, relevant chunks are retrieved from pgvector, and the chat model generates an answer using those chunks.
+2. **Evaluation platform:** a versioned dataset is sent through the same HTTP API. DeepEval evaluates the returned answers and contexts, while policy checks and baseline comparison produce a structured report.
+
+The diagram separates the **offline ingestion path**, the **online question-answering path**, and the **evaluation path**. The arrows show the actual direction of data flow.
+
+```mermaid
+flowchart TB
+    subgraph INGEST["1. DOCUMENT INGESTION — when documents are uploaded"]
+        direction LR
+        FILES["PDF · TXT · Markdown"] --> API_DOC["FastAPI<br/>POST /documents"]
+        API_DOC --> EXTRACT["Extract text<br/>and split into chunks"]
+        EXTRACT --> EMBED_DOC["OpenRouter<br/>embedding model"]
+        EMBED_DOC -->|"chunk vectors + metadata"| STORE[("PostgreSQL 16<br/>pgvector + HNSW")]
+    end
+
+    subgraph QUERY["2. LIVE RAG QUERY — for each user question"]
+        direction LR
+        QUESTION["User question"] --> API_QUERY["FastAPI<br/>POST /query"]
+        API_QUERY --> EMBED_QUERY["OpenRouter<br/>query embedding"]
+        EMBED_QUERY --> SEARCH["pgvector cosine-distance search<br/>rank chunks and select top-k"]
+        SEARCH --> CONTEXT["Retrieved context<br/>selected text chunks"]
+        CONTEXT --> PROMPT["Build prompt<br/>question + context"]
+        PROMPT --> GENERATE["OpenRouter<br/>chat model"]
+        GENERATE --> ANSWER["API response<br/>answer + retrieved contexts"]
+    end
+
+    STORE -->|"stored vectors"| SEARCH
+
+    subgraph EVAL["3. EVALUATION — exercises the live API"]
+        direction LR
+        DATASET["Versioned evaluation dataset<br/>questions + expected answers/context"]
+        DATASET --> RUNNER["Evaluation runner<br/>app.evaluate"]
+        RUNNER --> HTTP["Calls the same<br/>POST /query API"]
+        HTTP --> METRICS["DeepEval metrics<br/>+ correctness / abstention"]
+        METRICS --> POLICY["Policy quality gates<br/>coverage · consistency · thresholds"]
+        POLICY --> BASELINE["Baseline regression<br/>comparison"]
+        BASELINE --> REPORT[("JSON evaluation report<br/>scores · findings · usage · status")]
+    end
+
+    ANSWER -. "actual answer + retrieved contexts" .-> METRICS
+
+    classDef source fill:#17243a,stroke:#6f9cff,color:#f4f7fb,stroke-width:1.5px
+    classDef app fill:#102b3a,stroke:#43d9e8,color:#f4f7fb,stroke-width:1.5px
+    classDef model fill:#25203e,stroke:#a78bfa,color:#f4f7fb,stroke-width:1.5px
+    classDef storage fill:#142d2a,stroke:#46d39a,color:#f4f7fb,stroke-width:2px
+    classDef eval fill:#34291b,stroke:#ffca6a,color:#f4f7fb,stroke-width:1.5px
+    classDef report fill:#142d2a,stroke:#46d39a,color:#f4f7fb,stroke-width:2px
+
+    class FILES,QUESTION,DATASET source
+    class API_DOC,API_QUERY,EXTRACT,SEARCH,CONTEXT,PROMPT,ANSWER,RUNNER,HTTP app
+    class EMBED_DOC,EMBED_QUERY,GENERATE model
+    class STORE storage
+    class METRICS,POLICY,BASELINE eval
+    class REPORT report
 ```
+
+### How to read the diagram
+
+- **Ingestion happens first:** `POST /documents` extracts and chunks the uploaded file, obtains an embedding for each chunk through OpenRouter, and stores the vectors and document metadata in PostgreSQL with pgvector.
+- **A query uses the stored index:** `POST /query` embeds the question, runs a cosine-distance search against stored vectors, selects the top-k chunks, and sends the question plus those contexts to the configured OpenRouter chat model.
+- **The API returns evidence as well as an answer:** the response includes the answer and retrieved contexts, along with latency, token counts, and optional estimated cost.
+- **Evaluation exercises the real query path:** the runner submits each versioned dataset case through the same HTTP API. DeepEval evaluates the returned answer and context; additional policy checks assess correctness, abstention, retrieval coverage, judge consistency, and baseline regression.
+- **The report records the run:** the JSON report preserves case-level results, metric details, policy findings, usage, and comparison status.
+
+The evaluator is not inserted into the normal user request path. It is a separate workflow that tests the RAG application through its API.
 
 ## Project structure
 
